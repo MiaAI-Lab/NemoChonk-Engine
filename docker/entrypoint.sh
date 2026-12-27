@@ -6,6 +6,9 @@
 set -euo pipefail
 
 ROOT="${ROOT:-/opt/nemochonk}"
+if [[ "${DERISKED:-0}" == "1" && "${DEFAULT_MODEL_DIR:-}" == "/models/NemoChonk-Nano-95B-A7B-Preview" ]]; then
+  DEFAULT_MODEL_DIR="/models/NemoChonk-Nano-95B-A7B-Preview-Derisked"
+fi
 # shellcheck source=scripts/config.sh
 source "${ROOT}/scripts/config.sh"
 resolve_model_dir

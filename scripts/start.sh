@@ -140,6 +140,7 @@ HEALTH_URL="http://${HEALTH_HOST}:${PORT}"
 if [[ "${DRY_RUN}" == "1" ]]; then
   print_banner 1
   echo "[dry-run] Plan (no changes made):"
+  echo "  DERISKED        = ${DERISKED} (${HF_REPO_ID}, model_name=${MODEL_NAME})"
   echo "  MODEL_DIR       = ${MODEL_DIR} (${MODEL_DIR_SOURCE})"
   echo "  MODEL_COMPLETE  = $(model_dir_complete "${MODEL_DIR}" && echo yes || echo no-would-download)"
   echo "  PCA_SIDECAR     = ${PCA_SIDECAR} ($([[ -f "${PCA_SIDECAR}" ]] && echo present || echo missing))"

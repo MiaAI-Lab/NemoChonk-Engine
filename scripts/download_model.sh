@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HF_REPO_ID="${HF_REPO_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
-DEST="${1:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
+DERISKED="${DERISKED:-0}"
+if [[ "${DERISKED}" == "1" ]]; then
+  HF_REPO_ID="${HF_REPO_ID:-Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked}"
+  DEFAULT_DEST="${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview-Derisked"
+elif [[ "${DERISKED}" == "0" ]]; then
+  HF_REPO_ID="${HF_REPO_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+  DEFAULT_DEST="${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview"
+else
+  echo "[ERROR] DERISKED must be 0 or 1 (got: ${DERISKED})" >&2
+  exit 1
+fi
+DEST="${1:-${DEFAULT_DEST}}"
 MIN_FREE_GIB=12
 MIN_DISK_GIB=65
 

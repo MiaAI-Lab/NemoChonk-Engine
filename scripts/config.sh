@@ -45,10 +45,27 @@ if [[ "${NC_NO_LOCAL:-0}" != "1" && -f "${ROOT}/.env" ]]; then
 fi
 
 # 3. Defaults
-HF_REPO_ID="${HF_REPO_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+DERISKED="${DERISKED:-0}"                # 0 = mistralai/NemoChonk-Nano-95B-A7B-Preview; 1 = Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked
+_NC_STOCK_DEFAULT_MODEL_DIR="${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview"
+if [[ "${DERISKED}" == "1" ]]; then
+  HF_REPO_ID="${HF_REPO_ID:-Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked}"
+  DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview-Derisked}"
+  MODEL_NAME="${MODEL_NAME:-NemoChonk-Nano-Derisked}"
+elif [[ "${DERISKED}" == "0" ]]; then
+  HF_REPO_ID="${HF_REPO_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+  DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${_NC_STOCK_DEFAULT_MODEL_DIR}}"
+  MODEL_NAME="${MODEL_NAME:-NemoChonk-Nano}"
+else
+  echo "[ERROR] DERISKED must be 0 or 1 (got: ${DERISKED})" >&2
+  return 1 2>/dev/null || exit 1
+fi
+if [[ "${DERISKED}" == "1" && "${MODEL_DIR:-}" == "${_NC_STOCK_DEFAULT_MODEL_DIR}" ]]; then
+  echo "[ERROR] DERISKED=1 cannot reuse the stock MODEL_DIR (${MODEL_DIR}); unset MODEL_DIR or point it to a separate directory." >&2
+  return 1 2>/dev/null || exit 1
+fi
+unset _NC_STOCK_DEFAULT_MODEL_DIR
+export DERISKED HF_REPO_ID
 HF_CACHE_DIR="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
-DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
-MODEL_NAME="${MODEL_NAME:-NemoChonk-Nano}"
 
 GDP_QUANT="${GDP_QUANT:-mxfp8}"          # bf16 | mxfp8 (recommended) | mxfp4 (MXFP4 decode, MXFP8 prefill)
 TRUNK_QUANT="${TRUNK_QUANT:-mxfp8}"      # bf16 | mxfp8 (recommended) | mxfp4 (MXFP4 decode, MXFP8 prefill)

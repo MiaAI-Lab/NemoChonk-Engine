@@ -2,6 +2,10 @@
 # Copy to scripts/local.sh for persistent machine-local overrides (gitignored).
 # Precedence: exported environment > scripts/local.sh > .env > scripts/config.sh defaults.
 
+# Model checkpoint
+# DERISKED=0                 # 1 = Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked
+# MODEL_NAME=NemoChonk-Nano  # Defaults to NemoChonk-Nano-Derisked when DERISKED=1
+
 # Context & concurrency
 # MAX_SEQ_LEN=524288
 # MAX_SLOTS=8

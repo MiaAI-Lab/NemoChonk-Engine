@@ -3,6 +3,7 @@
 #
 # Usage:
 #   ./start.sh              Start (restarts if already running)
+#   DERISKED=1 ./start.sh   Serve Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked
 #   ./start.sh restart      Same as ./start.sh
 #   ./start.sh status       Show service status, /health, and /metrics summary
 #   ./start.sh banner       Preview the animated startup banner
@@ -12,6 +13,7 @@
 # Overrides (exported env > scripts/local.sh > .env > scripts/config.sh defaults):
 #   HOST=0.0.0.0            Bind host
 #   PORT=8888               HTTP port
+#   DERISKED=0              1 = Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked
 #   MODEL_DIR=...           Override model dir (default: HF cache, else downloads)
 #   GDP_QUANT=mxfp8         bf16 | mxfp8 | mxfp4
 #   TRUNK_QUANT=mxfp8       bf16 | mxfp8 | mxfp4

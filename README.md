@@ -121,6 +121,7 @@ make test
 ./scripts/setup_wsl.sh
 
 # 1. Download checkpoint (~59 GiB; includes low-RAM safety guard for DGX Spark)
+#    (Add DERISKED=1 to fetch Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked)
 ./scripts/download_model.sh ~/models/hf/NemoChonk-Nano-95B-A7B-Preview
 
 # 2. (Optional, auto-run by start.sh) Build the PCA MTP draft head sidecar
@@ -132,6 +133,9 @@ make test
 
 # 3. Launch engine daemon + OpenAI HTTP server (keyless 0.0.0.0:8888 by default)
 ./start.sh
+
+# Or serve the Derisked checkpoint (Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked)
+DERISKED=1 ./start.sh
 
 # Check status / preview animated banner / dry-run / stop services
 ./start.sh status
@@ -163,6 +167,9 @@ REM downloads NemoChonk-Nano (~59 GiB), builds the engine + PCA-256 head,
 REM and starts serving on http://0.0.0.0:8888
 start.bat
 
+REM Optional: serve the Derisked checkpoint (Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked)
+set DERISKED=1 && start.bat
+
 REM Optional: auto-install CUDA Toolkit inside WSL2 Ubuntu if nvcc is missing
 set AUTO_INSTALL_CUDA=1 && start.bat
 
@@ -192,14 +199,15 @@ Then allow inbound TCP `8888` through Windows Firewall (Administrator PowerShell
 New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol TCP -LocalPort 8888 -Action Allow
 ```
 
-*Overrides work via `set KEY=VALUE` before `start.bat` (e.g. `WSL_DISTRO`, `PORT`, `MAX_SEQ_LEN`, `MAX_SLOTS`, `GDP_QUANT`, `TRUNK_QUANT`, `MTP_STEPS`, `HF_TOKEN`, `DRY_RUN=1`, `NO_ANIM=1`, `NO_COLOR=1`) or persistently in `scripts/local.sh` / `.env`.*
+*Overrides work via `set KEY=VALUE` before `start.bat` (e.g. `WSL_DISTRO`, `PORT`, `DERISKED=1`, `MODEL_NAME`, `MAX_SEQ_LEN`, `MAX_SLOTS`, `GDP_QUANT`, `TRUNK_QUANT`, `MTP_STEPS`, `HF_TOKEN`, `DRY_RUN=1`, `NO_ANIM=1`, `NO_COLOR=1`) or persistently in `scripts/local.sh` / `.env`.*
 
 ### Common Runtime Overrides
 
 | Env Flag | Default | Purpose |
 |---|---|---|
+| `DERISKED` | `0` | `0`: [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview); `1`: [`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`](https://huggingface.co/Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked) (sets default `MODEL_NAME=NemoChonk-Nano-Derisked` and `~/models/hf/NemoChonk-Nano-95B-A7B-Preview-Derisked`) |
 | `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (`GDP_QUANT=mxfp4` / `TRUNK_QUANT=mxfp4`: keep MXFP8 weights for prefill, add MXFP4 copies for decode up to 32 rows; opt-in `int4_g32` trunk for max decode) |
-| `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
+| `MODEL_NAME` | `NemoChonk-Nano` (`NemoChonk-Nano-Derisked` when `DERISKED=1`) | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default) |
 | `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
@@ -317,6 +325,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 - **Engine & launcher:** created by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (`nemochonk-engine`, custom SM120/SM121 CUDA kernels, speculative PCA draft head, paged FP8 DSA stack, serving runtime, and DGX/RTX Spark launchers).
 - **Model & tokenizer:** **[Mistral AI](https://mistral.ai/)** for [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and `mistral_common` (downloaded/installed at runtime, subject to their respective licenses).
+- **Optional `DERISKED=1` checkpoint:** **[Blackfrost Research](https://huggingface.co/Blackfrost-Research)** for [`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`](https://huggingface.co/Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked).
 - **Inspiration:** thanks to **Ash Hart / [TensorFold](https://github.com/ashhart/TensorFold)** for the roofline multi-stream draft-depth allocator idea referenced in `src/engine.cu`.
 
 ## License

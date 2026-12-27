@@ -32,7 +32,8 @@ Precedence as `scripts/config.sh`: exported env > `scripts/local.sh` > `.env` > 
 
 | var | default | |
 |---|---|---|
-| `MODEL_DIR` | HF cache snapshot, else `~/models/hf/NemoChonk-Nano-95B-A7B-Preview` | bind-mounted at the same path |
+| `DERISKED` | `0` | `1` serves `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked` (`MODEL_NAME=NemoChonk-Nano-Derisked`) |
+| `MODEL_DIR` | HF cache snapshot, else `~/models/hf/NemoChonk-Nano-95B-A7B-Preview` (`...-Derisked` when `DERISKED=1`) | bind-mounted at the same path |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | host networking |
 | `GDP_QUANT` `TRUNK_QUANT` `LM_HEAD_QUANT` | `mxfp8` | |
 | `MAX_SEQ_LEN` `MAX_SLOTS` `MTP_STEPS` `HTTP_WORKERS` | `524288` `8` `3` `4` | |
