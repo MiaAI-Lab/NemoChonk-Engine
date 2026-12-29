@@ -13854,6 +13854,369 @@ static void test_rdma_ar_wide_v2_exactness(cudaStream_t stream) {
                static_cast<double>(total_bit_diffs + z_nonzero), "bit_diffs");
 }
 
+static void test_rdma_fuse_next_mixer_a8(cudaStream_t stream, bool run_bench = true) {
+    constexpr int D = 5632;
+    constexpr int L = 1536;
+    constexpr int S = 3;
+    constexpr int WORLD = 2;
+    constexpr int T_MAX = 32;
+    constexpr float EPS = 1e-5f;
+    constexpr float MAX_FORGET = 0.5f;
+    const size_t max_bytes = static_cast<size_t>(T_MAX) * (D + D / WORLD) * 2;
+
+    std::mt19937 rng(63002);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    std::vector<__nv_bfloat16> h_wide(static_cast<size_t>(T_MAX) * S * D);
+    std::vector<__nv_bfloat16> h_mp[WORLD], h_ex[WORLD], h_moe[WORLD];
+    for (int r = 0; r < WORLD; ++r) {
+        h_mp[r].resize(static_cast<size_t>(T_MAX) * D);
+        h_ex[r].resize(static_cast<size_t>(T_MAX) * D);
+        h_moe[r].resize(static_cast<size_t>(T_MAX) * L);
+        for (auto& v : h_mp[r])  v = __float2bfloat16(nd(rng));
+        for (auto& v : h_ex[r])  v = __float2bfloat16(nd(rng));
+        for (auto& v : h_moe[r]) v = __float2bfloat16(nd(rng));
+    }
+    for (auto& v : h_wide) v = __float2bfloat16(nd(rng));
+    std::vector<__nv_bfloat16> h_wl(S), h_rl(S), h_r1(S), h_r2(S), h_n1(D), h_n2(D);
+    std::vector<uint32_t> h_sign(D >> 5);
+    for (int s = 0; s < S; ++s) {
+        h_wl[s] = __float2bfloat16(nd(rng)); h_rl[s] = __float2bfloat16(nd(rng));
+        h_r1[s] = __float2bfloat16(nd(rng)); h_r2[s] = __float2bfloat16(nd(rng));
+    }
+    for (int d = 0; d < D; ++d) {
+        h_n1[d] = __float2bfloat16(1.0f + 0.1f * nd(rng));
+        h_n2[d] = __float2bfloat16(1.0f + 0.1f * nd(rng));
+    }
+    for (auto& v : h_sign) v = rng();
+
+    __nv_bfloat16 *d_w_ref = nullptr, *d_w_tst = nullptr, *d_mp = nullptr, *d_ex = nullptr;
+    __nv_bfloat16 *d_moe_r = nullptr, *d_moe_t = nullptr;
+    __nv_bfloat16 *d_o1_r = nullptr, *d_o1_t = nullptr, *d_o2_r = nullptr, *d_o2_t = nullptr;
+    __nv_bfloat16 *d_wl = nullptr, *d_rl = nullptr, *d_r1 = nullptr, *d_r2 = nullptr, *d_n1 = nullptr, *d_n2 = nullptr;
+    uint32_t *d_sign = nullptr, *d_q_r = nullptr, *d_q_t = nullptr;
+    float *d_sc_r = nullptr, *d_sc_t = nullptr, *d_sum_r = nullptr, *d_sum_t = nullptr;
+    uint8_t* d_src[4][WORLD] = {};
+    RdmaFlag *d_post[4] = {}, *d_wait[4][WORLD][2] = {};
+    unsigned long long *d_seq = nullptr, *d_ready = nullptr;
+    unsigned int *d_arr = nullptr, *d_dep = nullptr;
+
+    NC_CUDA_CHECK(cudaMalloc(&d_w_ref, h_wide.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_w_tst, h_wide.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_mp,    static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_ex,    static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_moe_r, static_cast<size_t>(T_MAX) * L * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_moe_t, static_cast<size_t>(T_MAX) * L * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_o1_r,  static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_o1_t,  static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_o2_r,  static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_o2_t,  static_cast<size_t>(T_MAX) * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_wl, S * 2)); NC_CUDA_CHECK(cudaMalloc(&d_rl, S * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_r1, S * 2)); NC_CUDA_CHECK(cudaMalloc(&d_r2, S * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_n1, D * 2)); NC_CUDA_CHECK(cudaMalloc(&d_n2, D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&d_sign,  h_sign.size() * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_q_r,   static_cast<size_t>(T_MAX) * (D >> 2) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_q_t,   static_cast<size_t>(T_MAX) * (D >> 2) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_r,  static_cast<size_t>(T_MAX) * (D >> 7) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_t,  static_cast<size_t>(T_MAX) * (D >> 7) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_sum_r, static_cast<size_t>(T_MAX) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_sum_t, static_cast<size_t>(T_MAX) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_seq,   sizeof(unsigned long long)));
+    NC_CUDA_CHECK(cudaMalloc(&d_ready, sizeof(unsigned long long)));
+    NC_CUDA_CHECK(cudaMalloc(&d_arr,   sizeof(unsigned int)));
+    NC_CUDA_CHECK(cudaMalloc(&d_dep,   sizeof(unsigned int)));
+    for (int sl = 0; sl < 4; ++sl) {
+        NC_CUDA_CHECK(cudaMalloc(&d_post[sl], sizeof(RdmaFlag)));
+        NC_CUDA_CHECK(cudaMemset(d_post[sl], 0, sizeof(RdmaFlag)));
+        for (int r = 0; r < WORLD; ++r) {
+            NC_CUDA_CHECK(cudaMalloc(&d_src[sl][r], max_bytes));
+            for (int k = 0; k < 2; ++k) {
+                NC_CUDA_CHECK(cudaMalloc(&d_wait[sl][r][k], sizeof(RdmaFlag)));
+                NC_CUDA_CHECK(cudaMemset(d_wait[sl][r][k], 0, sizeof(RdmaFlag)));
+            }
+        }
+    }
+    NC_CUDA_CHECK(cudaMemcpy(d_wl, h_wl.data(), S * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_rl, h_rl.data(), S * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_r1, h_r1.data(), S * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_r2, h_r2.data(), S * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_n1, h_n1.data(), D * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_n2, h_n2.data(), D * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_sign, h_sign.data(), h_sign.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemset(d_seq, 0, sizeof(unsigned long long)));
+    NC_CUDA_CHECK(cudaMemset(d_ready, 0, sizeof(unsigned long long)));
+    NC_CUDA_CHECK(cudaMemset(d_arr, 0, sizeof(unsigned int)));
+    NC_CUDA_CHECK(cudaMemset(d_dep, 0, sizeof(unsigned int)));
+
+    RdmaPfPlan pl_zero{};
+    uint64_t next_seq = 1;
+    int total_bit_diffs = 0;
+
+    for (int rank = 0; rank < WORLD; ++rank) {
+        const int peer = 1 - rank;
+        RdmaDevChannel ch{};
+        ch.rank = rank; ch.world = WORLD; ch.num_rails = 1; ch.cap = static_cast<uint32_t>(max_bytes);
+        ch.dual_rail_bytes = 0xffffffffu;
+        ch.seq = d_seq; ch.ready = d_ready; ch.arrive = d_arr; ch.depart = d_dep;
+        for (int sl = 0; sl < 4; ++sl) {
+            ch.post[sl] = d_post[sl];
+            for (int r = 0; r < WORLD; ++r) {
+                ch.src[sl][r] = d_src[sl][r];
+                ch.wait[sl][r][0] = d_wait[sl][r][0];
+                ch.wait[sl][r][1] = d_wait[sl][r][1];
+            }
+        }
+        const int D_loc = D / WORLD;
+        for (int exm = 0; exm < 3; ++exm) {
+            for (int mc = 0; mc <= 1; ++mc) {
+                if (exm == 2 && mc == 1) continue;
+                for (int r2 = 0; r2 <= 1; ++r2) {
+                    const int T = ((exm == 2 || exm == 0) && r2 == 1) ? 32 : ((exm == 1 && r2 == 1) ? 16 : 4);
+                    const size_t n_td = static_cast<size_t>(T) * D;
+                    const size_t n_tl = static_cast<size_t>(T) * L;
+                    const size_t mp_bytes  = n_td * 2;
+                    const size_t moe_bytes = mc ? n_tl * 2 : 0;
+                    const size_t ex_bytes  = (exm == 2) ? static_cast<size_t>(T) * D_loc * 2 : 0;
+                    const size_t tot_bytes = mp_bytes + moe_bytes + ex_bytes;
+
+                    std::vector<__nv_bfloat16> h_peer_pkt(tot_bytes / 2);
+                    std::memcpy(h_peer_pkt.data(), h_mp[peer].data(), mp_bytes);
+                    if (mc) std::memcpy(reinterpret_cast<uint8_t*>(h_peer_pkt.data()) + mp_bytes, h_moe[peer].data(), moe_bytes);
+                    if (exm == 2) {
+                        std::memcpy(reinterpret_cast<uint8_t*>(h_peer_pkt.data()) + mp_bytes,
+                                    h_ex[peer].data(), ex_bytes);
+                    }
+                    const __nv_bfloat16* ex_ptr = (exm == 0) ? nullptr : d_ex;
+                    if (exm == 1) NC_CUDA_CHECK(cudaMemcpyAsync(d_ex, h_ex[0].data(), mp_bytes, cudaMemcpyHostToDevice, stream));
+                    if (exm == 2) NC_CUDA_CHECK(cudaMemcpyAsync(d_ex, h_ex[rank].data(), ex_bytes, cudaMemcpyHostToDevice, stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(d_mp, h_mp[rank].data(), mp_bytes, cudaMemcpyHostToDevice, stream));
+
+                    auto stage_peer = [&](uint64_t s) {
+                        int sl = static_cast<int>(s & 3u);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(d_src[sl][peer], h_peer_pkt.data(), tot_bytes, cudaMemcpyHostToDevice, stream));
+                        RdmaFlag f{}; f.seq = s; f.nbytes = static_cast<uint32_t>(tot_bytes); f.op = 0u;
+                        NC_CUDA_CHECK(cudaMemcpyAsync(d_wait[sl][peer][0], &f, sizeof(RdmaFlag), cudaMemcpyHostToDevice, stream));
+                    };
+
+                    // Reference (DO_A8_OUT = false + standalone 16-warp A8)
+                    NC_CUDA_CHECK(cudaMemcpyAsync(d_w_ref, h_wide.data(), static_cast<size_t>(T) * S * D * 2, cudaMemcpyHostToDevice, stream));
+                    if (mc) NC_CUDA_CHECK(cudaMemcpyAsync(d_moe_r, h_moe[rank].data(), moe_bytes, cudaMemcpyHostToDevice, stream));
+                    stage_peer(next_seq++);
+                    launch_rdma_fused_allreduce_wide_residual(
+                        ch, d_w_ref, d_mp, ex_ptr, mc ? d_moe_r : nullptr, mc ? L : 0,
+                        d_wl, d_rl, MAX_FORGET, d_r1, d_n1, d_o1_r,
+                        r2 ? d_r2 : nullptr, r2 ? d_n2 : nullptr, r2 ? d_o2_r : nullptr,
+                        T, D, S, EPS, stream, nullptr, 0u, exm == 2, &pl_zero, nullptr, nullptr);
+                    ref63_rot_quant_a8_16warp_kernel<<<T, 512, 0, stream>>>(d_o1_r, d_sign, d_q_r, d_sc_r, d_sum_r, D);
+
+                    // Test (DO_A8_OUT = true)
+                    NC_CUDA_CHECK(cudaMemcpyAsync(d_w_tst, h_wide.data(), static_cast<size_t>(T) * S * D * 2, cudaMemcpyHostToDevice, stream));
+                    if (mc) NC_CUDA_CHECK(cudaMemcpyAsync(d_moe_t, h_moe[rank].data(), moe_bytes, cudaMemcpyHostToDevice, stream));
+                    stage_peer(next_seq++);
+                    RdmaFitqA8Out a8{};
+                    a8.sign_in = d_sign; a8.a8_q = d_q_t; a8.a8_scale = d_sc_t; a8.a8_sum = d_sum_t; a8.zero_sum_out = nullptr;
+                    launch_rdma_fused_allreduce_wide_residual(
+                        ch, d_w_tst, d_mp, ex_ptr, mc ? d_moe_t : nullptr, mc ? L : 0,
+                        d_wl, d_rl, MAX_FORGET, d_r1, d_n1, d_o1_t,
+                        r2 ? d_r2 : nullptr, r2 ? d_n2 : nullptr, r2 ? d_o2_t : nullptr,
+                        T, D, S, EPS, stream, nullptr, 0u, exm == 2, &pl_zero, nullptr, &a8);
+                    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    auto cmp_u16 = [&](const void* dr, const void* dt, size_t n) {
+                        std::vector<uint16_t> hr(n), ht(n);
+                        NC_CUDA_CHECK(cudaMemcpy(hr.data(), dr, n * 2, cudaMemcpyDeviceToHost));
+                        NC_CUDA_CHECK(cudaMemcpy(ht.data(), dt, n * 2, cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < n; ++i) if (hr[i] != ht[i]) ++total_bit_diffs;
+                    };
+                    auto cmp_u32 = [&](const void* dr, const void* dt, size_t n) {
+                        std::vector<uint32_t> hr(n), ht(n);
+                        NC_CUDA_CHECK(cudaMemcpy(hr.data(), dr, n * 4, cudaMemcpyDeviceToHost));
+                        NC_CUDA_CHECK(cudaMemcpy(ht.data(), dt, n * 4, cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < n; ++i) if (hr[i] != ht[i]) ++total_bit_diffs;
+                    };
+                    cmp_u16(d_w_ref, d_w_tst, static_cast<size_t>(T) * S * D);
+                    cmp_u16(d_o1_r, d_o1_t, n_td);
+                    if (mc) cmp_u16(d_moe_r, d_moe_t, n_tl);
+                    if (r2) cmp_u16(d_o2_r, d_o2_t, n_td);
+                    cmp_u32(d_q_r, d_q_t, static_cast<size_t>(T) * (D >> 2));
+                    cmp_u32(d_sc_r, d_sc_t, static_cast<size_t>(T) * (D >> 7));
+                    cmp_u32(d_sum_r, d_sum_t, static_cast<size_t>(T));
+                }
+            }
+        }
+    }
+
+    // Also test get_fitq_next_a8_buffers + launch_fitq_linear_prequant_decode vs launch_fitq_linear across FQ3P5/FQ5/FQ6
+    int lin_bit_diffs = 0;
+    {
+        uint32_t* n_q = nullptr;
+        float *n_sc = nullptr, *n_sum = nullptr;
+        get_fitq_next_a8_buffers(stream, n_q, n_sc, n_sum);
+        std::vector<__nv_bfloat16> h_x(32ULL * D);
+        for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+        __nv_bfloat16 *dx = nullptr, *dy_r = nullptr, *dy_t = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&dx, h_x.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dy_r, 32ULL * 1536 * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dy_t, 32ULL * 1536 * 2));
+        NC_CUDA_CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        auto make_w63 = [](FitqCode code, int N, int K, uint16_t rot_out, std::mt19937& gen) -> LinearWeight {
+            LinearWeight W{};
+            W.N = N; W.K = K; W.mode = WeightQuantMode::FITQ2;
+            W.fitq_code = code; W.fitq_rot_out = rot_out;
+            std::vector<uint32_t> h_st(W.data_bytes() / 4);
+            for (auto& v : h_st) v = gen();
+            std::vector<float> h_sr(N);
+            std::uniform_real_distribution<float> sd(0.002f, 0.01f);
+            for (int i = 0; i < N; ++i) h_sr[i] = sd(gen);
+            std::vector<uint32_t> h_si(K / 32), h_so(rot_out > 1 ? (N / 32) : 0);
+            for (auto& v : h_si) v = gen();
+            for (auto& v : h_so) v = gen();
+            NC_CUDA_CHECK(cudaMalloc(&W.data, W.data_bytes()));
+            NC_CUDA_CHECK(cudaMalloc(&W.fitq_s_row, static_cast<size_t>(N) * 4));
+            NC_CUDA_CHECK(cudaMalloc(&W.fitq_sign_in, h_si.size() * 4));
+            NC_CUDA_CHECK(cudaMemcpy(W.data, h_st.data(), W.data_bytes(), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(W.fitq_s_row, h_sr.data(), static_cast<size_t>(N) * 4, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(W.fitq_sign_in, h_si.data(), h_si.size() * 4, cudaMemcpyHostToDevice));
+            if (rot_out > 1) {
+                NC_CUDA_CHECK(cudaMalloc(&W.fitq_sign_out, h_so.size() * 4));
+                NC_CUDA_CHECK(cudaMemcpy(W.fitq_sign_out, h_so.data(), h_so.size() * 4, cudaMemcpyHostToDevice));
+            }
+            return W;
+        };
+        for (FitqCode fc : {FitqCode::FQ3P5, FitqCode::FQ5, FitqCode::FQ6}) {
+            for (uint16_t rot_out : {static_cast<uint16_t>(128), static_cast<uint16_t>(1)}) {
+                LinearWeight W = make_w63(fc, 1536, D, rot_out, rng);
+                for (int M : {1, 8, 16, 32}) {
+                    for (bool accum : {false, true}) {
+                        if (accum) {
+                            std::vector<__nv_bfloat16> hy(static_cast<size_t>(M) * 1536);
+                            for (auto& v : hy) v = __float2bfloat16(nd(rng));
+                            NC_CUDA_CHECK(cudaMemcpyAsync(dy_r, hy.data(), hy.size() * 2, cudaMemcpyHostToDevice, stream));
+                            NC_CUDA_CHECK(cudaMemcpyAsync(dy_t, hy.data(), hy.size() * 2, cudaMemcpyHostToDevice, stream));
+                        }
+                        launch_fitq_linear(dx, W, dy_r, nullptr, 0, M, accum, stream);
+                        ref63_rot_quant_a8_16warp_kernel<<<M, 512, 0, stream>>>(
+                            dx, W.fitq_sign_in, n_q, n_sc, (fc == FitqCode::FQ5) ? n_sum : nullptr, D);
+                        launch_fitq_linear_prequant_decode(
+                            n_q, n_sc, (fc == FitqCode::FQ5) ? n_sum : nullptr, W, dy_t, M, accum, stream);
+                        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::vector<uint16_t> hr(static_cast<size_t>(M) * 1536), ht(hr.size());
+                        NC_CUDA_CHECK(cudaMemcpy(hr.data(), dy_r, hr.size() * 2, cudaMemcpyDeviceToHost));
+                        NC_CUDA_CHECK(cudaMemcpy(ht.data(), dy_t, ht.size() * 2, cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < hr.size(); ++i) if (hr[i] != ht[i]) ++lin_bit_diffs;
+                    }
+                }
+                cudaFree(const_cast<void*>(W.data));
+                cudaFree(const_cast<float*>(W.fitq_s_row));
+                cudaFree(const_cast<uint32_t*>(W.fitq_sign_in));
+                cudaFree(const_cast<uint32_t*>(W.fitq_sign_out));
+            }
+        }
+        cudaFree(dx); cudaFree(dy_r); cudaFree(dy_t);
+    }
+
+    if (run_bench) {
+        constexpr size_t FLUSH_BYTES = 64ULL << 20;
+        uint8_t* dflush = nullptr;
+        cudaEvent_t ev0, ev1;
+        NC_CUDA_CHECK(cudaMalloc(&dflush, FLUSH_BYTES));
+        NC_CUDA_CHECK(cudaEventCreate(&ev0));
+        NC_CUDA_CHECK(cudaEventCreate(&ev1));
+        RdmaDevChannel ch{};
+        ch.rank = 0; ch.world = WORLD; ch.num_rails = 1; ch.cap = static_cast<uint32_t>(max_bytes);
+        ch.dual_rail_bytes = 0xffffffffu;
+        ch.seq = d_seq; ch.ready = d_ready; ch.arrive = d_arr; ch.depart = d_dep;
+        for (int sl = 0; sl < 4; ++sl) {
+            ch.post[sl] = d_post[sl];
+            for (int r = 0; r < WORLD; ++r) {
+                ch.src[sl][r] = d_src[sl][r];
+                ch.wait[sl][r][0] = d_wait[sl][r][0];
+                ch.wait[sl][r][1] = d_wait[sl][r][1];
+            }
+        }
+        const int D_loc = D / WORLD;
+        RdmaFitqA8Out a8{};
+        a8.sign_in = d_sign; a8.a8_q = d_q_t; a8.a8_scale = d_sc_t; a8.a8_sum = d_sum_t; a8.zero_sum_out = nullptr;
+        std::printf("  [63B microbench] AR#2 wide v2 (D=%d, EXM=2, MC=0, R2=1, cold-L2 64 MiB flush, 30 iters):\n", D);
+        for (int T : {1, 4, 8, 16, 32}) {
+            const size_t mp_bytes = static_cast<size_t>(T) * D * 2;
+            const size_t ex_bytes = static_cast<size_t>(T) * D_loc * 2;
+            const size_t tot_bytes = mp_bytes + ex_bytes;
+            std::vector<__nv_bfloat16> h_peer_pkt(tot_bytes / 2);
+            std::memcpy(h_peer_pkt.data(), h_mp[1].data(), mp_bytes);
+            std::memcpy(reinterpret_cast<uint8_t*>(h_peer_pkt.data()) + mp_bytes, h_ex[1].data(), ex_bytes);
+            NC_CUDA_CHECK(cudaMemcpy(d_mp, h_mp[0].data(), mp_bytes, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(d_ex, h_ex[0].data(), ex_bytes, cudaMemcpyHostToDevice));
+            for (int sl = 0; sl < 4; ++sl) {
+                NC_CUDA_CHECK(cudaMemcpy(d_src[sl][1], h_peer_pkt.data(), tot_bytes, cudaMemcpyHostToDevice));
+            }
+            auto stage_ready = [&](uint64_t s) {
+                int sl = static_cast<int>(s & 3u);
+                RdmaFlag f{}; f.seq = s; f.nbytes = static_cast<uint32_t>(tot_bytes); f.op = 0u;
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_wait[sl][1][0], &f, sizeof(RdmaFlag), cudaMemcpyHostToDevice, stream));
+            };
+            float ms_off = 0.0f, ms_on = 0.0f;
+            for (int on = 0; on < 2; ++on) {
+                for (int w = 0; w < 3; ++w) {
+                    stage_ready(next_seq++);
+                    launch_rdma_fused_allreduce_wide_residual(
+                        ch, d_w_tst, d_mp, d_ex, nullptr, 0,
+                        d_wl, d_rl, MAX_FORGET, d_r1, d_n1, d_o1_t,
+                        d_r2, d_n2, d_o2_t, T, D, S, EPS, stream,
+                        nullptr, 0u, true, &pl_zero, nullptr, on ? &a8 : nullptr);
+                    if (!on) ref63_rot_quant_a8_16warp_kernel<<<T, 512, 0, stream>>>(d_o1_t, d_sign, d_q_r, d_sc_r, d_sum_r, D);
+                }
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                constexpr int ITERS = 30;
+                float sum_ms = 0.0f;
+                for (int it = 0; it < ITERS; ++it) {
+                    stage_ready(next_seq++);
+                    NC_CUDA_CHECK(cudaMemsetAsync(dflush, it & 255, FLUSH_BYTES, stream));
+                    NC_CUDA_CHECK(cudaEventRecord(ev0, stream));
+                    launch_rdma_fused_allreduce_wide_residual(
+                        ch, d_w_tst, d_mp, d_ex, nullptr, 0,
+                        d_wl, d_rl, MAX_FORGET, d_r1, d_n1, d_o1_t,
+                        d_r2, d_n2, d_o2_t, T, D, S, EPS, stream,
+                        nullptr, 0u, true, &pl_zero, nullptr, on ? &a8 : nullptr);
+                    if (!on) ref63_rot_quant_a8_16warp_kernel<<<T, 512, 0, stream>>>(d_o1_t, d_sign, d_q_r, d_sc_r, d_sum_r, D);
+                    NC_CUDA_CHECK(cudaEventRecord(ev1, stream));
+                    NC_CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float dt = 0.0f;
+                    NC_CUDA_CHECK(cudaEventElapsedTime(&dt, ev0, ev1));
+                    sum_ms += dt;
+                }
+                if (!on) ms_off = sum_ms / ITERS;
+                else     ms_on  = sum_ms / ITERS;
+            }
+            const float delta = ms_on - ms_off;
+            std::printf("    T=%2d: OFF=%.4f ms  ON=%.4f ms  delta=%+.4f ms (%+.1f%%)  51x=%+.3f ms/step\n",
+                        T, ms_off, ms_on, delta, 100.0f * delta / ms_off, 51.0f * delta);
+        }
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        cudaFree(dflush);
+    }
+
+    for (int sl = 0; sl < 4; ++sl) {
+        cudaFree(d_post[sl]);
+        for (int r = 0; r < WORLD; ++r) {
+            cudaFree(d_src[sl][r]);
+            cudaFree(d_wait[sl][r][0]);
+            cudaFree(d_wait[sl][r][1]);
+        }
+    }
+    cudaFree(d_w_ref); cudaFree(d_w_tst); cudaFree(d_mp); cudaFree(d_ex);
+    cudaFree(d_moe_r); cudaFree(d_moe_t); cudaFree(d_o1_r); cudaFree(d_o1_t); cudaFree(d_o2_r); cudaFree(d_o2_t);
+    cudaFree(d_wl); cudaFree(d_rl); cudaFree(d_r1); cudaFree(d_r2); cudaFree(d_n1); cudaFree(d_n2);
+    cudaFree(d_sign); cudaFree(d_q_r); cudaFree(d_q_t); cudaFree(d_sc_r); cudaFree(d_sc_t);
+    cudaFree(d_sum_r); cudaFree(d_sum_t);
+    cudaFree(d_seq); cudaFree(d_ready); cudaFree(d_arr); cudaFree(d_dep);
+
+    check_pass("63B: v2 full DO_A8_OUT dispatch matrix (EXM/MC/R2/rank) + prequant_decode parity",
+               total_bit_diffs == 0 && lin_bit_diffs == 0,
+               static_cast<double>(total_bit_diffs + lin_bit_diffs), "bit_diffs");
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -13886,6 +14249,7 @@ int main(int argc, char** argv) {
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
     if (only_63) {
         test_rdma_ar_wide_v2_exactness(stream);
+        test_rdma_fuse_next_mixer_a8(stream, false);
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -13960,6 +14324,7 @@ int main(int argc, char** argv) {
     test_fitq2_round26_kernels(stream);
     test_fitq2_round27_kernels(stream);
     test_rdma_ar_wide_v2_exactness(stream);
+    test_rdma_fuse_next_mixer_a8(stream);
     }
 
     cublasLtDestroy(lt);

@@ -386,7 +386,15 @@ struct FitqStreamWorkspace {
 
     // Self-resetting per-N128-block split-K arrival counters (zeroed once at init, CUDA-graph safe!)
     int32_t* d_sk_arrive      = nullptr; // [512]
+
+    // Dedicated decode A8 buffer for fused AR#2 -> next-block mixer (survives MoE/norm scratch reuse)
+    uint32_t* next_a8_q       = nullptr; // [32, 6144/4]
+    float*    next_a8_scale   = nullptr; // [32, 6144/128]
+    float*    next_a8_sum     = nullptr; // [32]
 };
+
+constexpr int FITQ_NEXT_A8_MAX_M      = 32;
+constexpr int FITQ_NEXT_A8_MAX_K      = 6144;
 
 constexpr int FITQ_MAX_STREAMS        = 4;
 constexpr int FITQ_MAX_DIM            = 22528;
@@ -439,6 +447,9 @@ void ensure_fitq_workspaces_locked() {
         NC_CUDA_CHECK(cudaMalloc(&w.d_inter_scale, row_scale * static_cast<size_t>(FITQ_MOE_MAX_SLOTS) * 32 * sizeof(float)));
         NC_CUDA_CHECK(cudaMalloc(&w.d_sk_arrive,   512 * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMemset(w.d_sk_arrive, 0, 512 * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&w.next_a8_q,     static_cast<size_t>(FITQ_NEXT_A8_MAX_M) * (FITQ_NEXT_A8_MAX_K / 4) * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&w.next_a8_scale, static_cast<size_t>(FITQ_NEXT_A8_MAX_M) * (FITQ_NEXT_A8_MAX_K / 128) * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&w.next_a8_sum,   static_cast<size_t>(FITQ_NEXT_A8_MAX_M) * sizeof(float)));
     }
     g_fitq_ws_ready = true;
 }
@@ -8326,6 +8337,36 @@ void launch_fitq_linear_prequant(
     dispatch_fitq_prequant_prefill_bf16(A_q, A_scale, A_sum, W, Y, M, accumulate_y, stream, W_optc);
 }
 
+void launch_fitq_linear_prequant_decode(
+    const uint32_t* A_q,
+    const float* A_scale,
+    const float* A_sum,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream)
+{
+    if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+    if (M > FITQ_NEXT_A8_MAX_M || W.K > FITQ_NEXT_A8_MAX_K) {
+        std::fprintf(stderr, "[fitq] Fatal: prequant decode geometry out of range (M=%d K=%d)\n", M, W.K);
+        std::abort();
+    }
+    FitqStreamWorkspace& ws = get_fitq_ws(stream);
+    const bool rot_out = (W.fitq_rot_out > 1);
+    const int row_step = (rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m() : 16;
+    for (int m0 = 0; m0 < M; m0 += row_step) {
+        const int mb = std::min(row_step, M - m0);
+        dispatch_fitq_prequant_decode_bf16(
+            A_q + static_cast<int64_t>(m0) * (W.K >> 2),
+            A_scale + static_cast<int64_t>(m0) * (W.K >> 7),
+            (A_sum != nullptr) ? (A_sum + m0) : nullptr,
+            W,
+            Y + static_cast<int64_t>(m0) * W.N,
+            ws, mb, accumulate_y, stream);
+    }
+}
+
 void launch_fitq_dequant_unrotate_rows(
     const LinearWeight& W,
     int n0, int nr,
@@ -8453,6 +8494,18 @@ void get_fitq_a8_buffers(
     a8_scale = ws.a8_scale;
     a8_sum   = ws.a8_sum;
     a8_sum2  = reinterpret_cast<float*>(ws.ztmp_bf16) + 32 * 256;
+}
+
+void get_fitq_next_a8_buffers(
+    cudaStream_t stream,
+    uint32_t*& next_a8_q,
+    float*& next_a8_scale,
+    float*& next_a8_sum)
+{
+    FitqStreamWorkspace& ws = get_fitq_ws(stream);
+    next_a8_q     = ws.next_a8_q;
+    next_a8_scale = ws.next_a8_scale;
+    next_a8_sum   = ws.next_a8_sum;
 }
 
 void launch_fitq_ffn_pair_prequant(

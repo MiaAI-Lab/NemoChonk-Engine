@@ -339,6 +339,16 @@ void launch_fitq_linear_prequant(
     bool accumulate_y,
     cudaStream_t stream);
 
+void launch_fitq_linear_prequant_decode(
+    const uint32_t* A_q,
+    const float* A_scale,
+    const float* A_sum,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream);
+
 void launch_fitq_pca_rerank(
     const __nv_bfloat16* h_sub,
     const LinearWeight& lm_head,
@@ -384,6 +394,12 @@ void get_fitq_a8_buffers(
     float*& a8_scale,
     float*& a8_sum,
     float*& a8_sum2);
+
+void get_fitq_next_a8_buffers(
+    cudaStream_t stream,
+    uint32_t*& next_a8_q,
+    float*& next_a8_scale,
+    float*& next_a8_sum);
 
 void launch_fitq_ffn_pair_prequant(
     const LinearWeight& W1,

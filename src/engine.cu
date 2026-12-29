@@ -6179,10 +6179,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const char* e = std::getenv("NC_FITQ2_AR_V2");
         return e ? (std::atoi(e) != 0) : true;
     }();
+    static const bool env_fitq2_fuse_next_mixer_a8 = []() {
+        const char* e = std::getenv("NC_FITQ2_FUSE_NEXT_MIXER_A8");
+        return e ? (std::atoi(e) != 0) : false;
+    }();
     const bool is_fitq2_tp24    = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp == 2 || tp == 4);
     const bool use_ar_v2        = env_fitq2_ar_v2 && is_fitq2_tp24 && (total_rows <= 32);
     const bool use_fuse_ar_a8   = use_ar_v2 && env_fitq2_fuse_ar_a8 && (total_rows <= (env_fitq2_decode_m32 ? 32 : 16));
     const bool use_fuse_moe_f32 = use_ar_v2 && env_fitq2_fuse_moe_f32 && (total_rows <= 16);
+    const bool use_fuse_next_mixer_a8 = use_ar_v2 && env_fitq2_fuse_next_mixer_a8 &&
+                                        (total_rows <= (env_fitq2_decode_m32 ? 32 : 16)) &&
+                                        (cfg.num_residual_streams == 3) && (cfg.dim <= 6144) && ((cfg.dim & 127) == 0);
 
     uint32_t* main_a8_q = nullptr;
     float* main_a8_sc = nullptr;
@@ -6191,6 +6198,13 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     if (use_fuse_ar_a8) {
         get_fitq_a8_buffers(main_stream_, main_a8_q, main_a8_sc, main_a8_sum, main_a8_sum2);
     }
+    uint32_t* next_a8_q = nullptr;
+    float* next_a8_sc = nullptr;
+    float* next_a8_sum = nullptr;
+    if (use_fuse_next_mixer_a8) {
+        get_fitq_next_a8_buffers(main_stream_, next_a8_q, next_a8_sc, next_a8_sum);
+    }
+    bool next_a8_valid = false;
 
     // Round 17: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
     const int pf_ctas = use_ar_v2 ? pf_plan_ctas_ : 0;
@@ -6261,8 +6275,16 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         }
 
         if (blk.spec.mixer == MixerType::GDP) {
-            launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.wqkv_gate, scratch_.gdp_qkv_gate,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            if (next_a8_valid && blk.gdp.wqkv_gate.mode == WeightQuantMode::FITQ2) {
+                launch_fitq_linear_prequant_decode(
+                    next_a8_q, next_a8_sc,
+                    (blk.gdp.wqkv_gate.fitq_code == FitqCode::FQ5) ? next_a8_sum : nullptr,
+                    blk.gdp.wqkv_gate, scratch_.gdp_qkv_gate, total_rows, false, main_stream_);
+            } else {
+                launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.wqkv_gate, scratch_.gdp_qkv_gate,
+                              scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            }
+            next_a8_valid = false;
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_gdp_causal_conv1d_silu_lanes_dev(
@@ -6300,8 +6322,16 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                              scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps,
                              main_stream_, dsa_kw);
-            launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            if (next_a8_valid && smqa.wqkv.mode == WeightQuantMode::FITQ2) {
+                launch_fitq_linear_prequant_decode(
+                    next_a8_q, next_a8_sc,
+                    (smqa.wqkv.fitq_code == FitqCode::FQ5) ? next_a8_sum : nullptr,
+                    smqa.wqkv, scratch_.smqa_qkv, total_rows, false, main_stream_);
+            } else {
+                launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
+                              scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            }
+            next_a8_valid = false;
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -6382,13 +6412,32 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             if (use_ar_v2) pf_add(pl_next, weights_.lm_head);
         }
 
+        const LinearWeight* next_mixer_w = nullptr;
+        if (bi + 1 < n_blocks) {
+            const auto& nb = weights_.blocks[bi + 1];
+            next_mixer_w = (nb.spec.mixer == MixerType::SPARSE_MQA) ? &nb.smqa.wqkv : &nb.gdp.wqkv_gate;
+        }
+        const bool fuse_next_a8 = use_fuse_next_mixer_a8 && (next_mixer_w != nullptr) &&
+                                  (next_r1_logit != nullptr) && (next_o1 != nullptr) &&
+                                  (next_mixer_w->mode == WeightQuantMode::FITQ2) && (next_mixer_w->K == cfg.dim);
+        RdmaFitqA8Out a8_next{};
+        if (fuse_next_a8) {
+            a8_next.sign_in      = next_mixer_w->fitq_sign_in;
+            a8_next.a8_q         = next_a8_q;
+            a8_next.a8_scale     = next_a8_sc;
+            a8_next.a8_sum       = (next_mixer_w->fitq_code == FitqCode::FQ5) ? next_a8_sum : nullptr;
+            a8_next.zero_sum_out = nullptr;
+        }
+
         if (blk.spec.ffn == FfnType::NONE) {
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr, nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
                 next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
-                pf_next_ptr, pf_next_bytes, false, use_ar_v2 ? &pl_next : nullptr);
+                pf_next_ptr, pf_next_bytes, false, use_ar_v2 ? &pl_next : nullptr,
+                nullptr, fuse_next_a8 ? &a8_next : nullptr);
+            next_a8_valid = fuse_next_a8;
         } else if (blk.spec.ffn == FfnType::DENSE) {
             const void* pf_ffn_ptr = nullptr; uint32_t pf_ffn_bytes = 0u;
             pick_pf(blk.dense_ffn.w1, pf_ffn_ptr, pf_ffn_bytes);
@@ -6436,7 +6485,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
                 next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
-                pf_next_ptr, pf_next_bytes, false, use_ar_v2 ? &pl_next : nullptr);
+                pf_next_ptr, pf_next_bytes, false, use_ar_v2 ? &pl_next : nullptr,
+                nullptr, fuse_next_a8 ? &a8_next : nullptr);
+            next_a8_valid = fuse_next_a8;
         } else if (split_ar1) {
             // Round 24 Bet 1 (FITQ2 TP=4, T in [5, 8]): Split Coalesced AR#1 into Mixer AR#1a (hidden behind W1+W2)
             // + Standalone Latent AR#1b (hidden behind shared_w1+w2 alongside routed_up_sharded)!
@@ -6488,7 +6539,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
                 next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
-                pf_next_ptr, pf_next_bytes, shard_up, use_ar_v2 ? &pl_next : nullptr);
+                pf_next_ptr, pf_next_bytes, shard_up, use_ar_v2 ? &pl_next : nullptr,
+                nullptr, fuse_next_a8 ? &a8_next : nullptr);
+            next_a8_valid = fuse_next_a8;
         } else {
             if (overlap_moe_rdma) {
                 NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, moe_done_ev_, 0));
@@ -6553,7 +6606,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
                 next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
-                pf_next_ptr, pf_next_bytes, shard_up, use_ar_v2 ? &pl_next : nullptr);
+                pf_next_ptr, pf_next_bytes, shard_up, use_ar_v2 ? &pl_next : nullptr,
+                nullptr, fuse_next_a8 ? &a8_next : nullptr);
+            next_a8_valid = fuse_next_a8;
         }
     }
 }

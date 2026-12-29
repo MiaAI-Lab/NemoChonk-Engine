@@ -6925,40 +6925,40 @@ void launch_rdma_fused_allreduce_wide_residual(
     if (pf_plan != nullptr && num_streams == 3 && T <= 32 && do_r1 && (!has_moe || (L >> 3) <= 256)) {
         const RdmaFitqA8Out a8_arg = do_a8 ? *fitq_a8_out : RdmaFitqA8Out{};
         const int grid = T + pf_plan->ctas;
-        if (do_a8 && !has_extra && !do_r2 && ((D & 127) == 0)) {
-            if (has_moe) {
-                rdma_fused_ar_wide_v2_kernel<0, true, true, false, true><<<grid, 256, 0, stream>>>(
-                    ch, wide_streams, mixer_partial, extra_update, moe_latent_io, moe_latent_f32_in, L,
-                    write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, out1_normed,
-                    read2_logit, norm2_weight, out2_normed, T, D, eps, *pf_plan, a8_arg);
-            } else {
-                rdma_fused_ar_wide_v2_kernel<0, false, true, false, true><<<grid, 256, 0, stream>>>(
-                    ch, wide_streams, mixer_partial, extra_update, moe_latent_io, moe_latent_f32_in, L,
-                    write_logit, retention_logit, max_forget,
-                    read1_logit, norm1_weight, out1_normed,
-                    read2_logit, norm2_weight, out2_normed, T, D, eps, *pf_plan, a8_arg);
-            }
-            return;
-        }
-        #define DISPATCH_AR_WIDE_V2(EXM, MC, R2) \
-            rdma_fused_ar_wide_v2_kernel<EXM, MC, true, R2, false><<<grid, 256, 0, stream>>>( \
+        #define DISPATCH_AR_WIDE_V2(EXM, MC, R2, A8) \
+            rdma_fused_ar_wide_v2_kernel<EXM, MC, true, R2, A8><<<grid, 256, 0, stream>>>( \
                 ch, wide_streams, mixer_partial, extra_update, moe_latent_io, moe_latent_f32_in, L, \
                 write_logit, retention_logit, max_forget, \
                 read1_logit, norm1_weight, out1_normed, \
                 read2_logit, norm2_weight, out2_normed, T, D, eps, *pf_plan, a8_arg)
         const int exm = sh_extra ? 2 : (has_extra ? 1 : 0);
-        switch (exm * 4 + (has_moe ? 2 : 0) + (do_r2 ? 1 : 0)) {
-            case 0:  DISPATCH_AR_WIDE_V2(0, false, false); break;
-            case 1:  DISPATCH_AR_WIDE_V2(0, false, true);  break;
-            case 2:  DISPATCH_AR_WIDE_V2(0, true,  false); break;
-            case 3:  DISPATCH_AR_WIDE_V2(0, true,  true);  break;
-            case 4:  DISPATCH_AR_WIDE_V2(1, false, false); break;
-            case 5:  DISPATCH_AR_WIDE_V2(1, false, true);  break;
-            case 6:  DISPATCH_AR_WIDE_V2(1, true,  false); break;
-            case 7:  DISPATCH_AR_WIDE_V2(1, true,  true);  break;
-            case 8:  DISPATCH_AR_WIDE_V2(2, false, false); break;
-            default: DISPATCH_AR_WIDE_V2(2, false, true);  break;
+        const int key = exm * 4 + (has_moe ? 2 : 0) + (do_r2 ? 1 : 0);
+        if (do_a8 && ((D & 127) == 0)) {
+            switch (key) {
+                case 0:  DISPATCH_AR_WIDE_V2(0, false, false, true); break;
+                case 1:  DISPATCH_AR_WIDE_V2(0, false, true,  true); break;
+                case 2:  DISPATCH_AR_WIDE_V2(0, true,  false, true); break;
+                case 3:  DISPATCH_AR_WIDE_V2(0, true,  true,  true); break;
+                case 4:  DISPATCH_AR_WIDE_V2(1, false, false, true); break;
+                case 5:  DISPATCH_AR_WIDE_V2(1, false, true,  true); break;
+                case 6:  DISPATCH_AR_WIDE_V2(1, true,  false, true); break;
+                case 7:  DISPATCH_AR_WIDE_V2(1, true,  true,  true); break;
+                case 8:  DISPATCH_AR_WIDE_V2(2, false, false, true); break;
+                default: DISPATCH_AR_WIDE_V2(2, false, true,  true); break;
+            }
+        } else {
+            switch (key) {
+                case 0:  DISPATCH_AR_WIDE_V2(0, false, false, false); break;
+                case 1:  DISPATCH_AR_WIDE_V2(0, false, true,  false); break;
+                case 2:  DISPATCH_AR_WIDE_V2(0, true,  false, false); break;
+                case 3:  DISPATCH_AR_WIDE_V2(0, true,  true,  false); break;
+                case 4:  DISPATCH_AR_WIDE_V2(1, false, false, false); break;
+                case 5:  DISPATCH_AR_WIDE_V2(1, false, true,  false); break;
+                case 6:  DISPATCH_AR_WIDE_V2(1, true,  false, false); break;
+                case 7:  DISPATCH_AR_WIDE_V2(1, true,  true,  false); break;
+                case 8:  DISPATCH_AR_WIDE_V2(2, false, false, false); break;
+                default: DISPATCH_AR_WIDE_V2(2, false, true,  false); break;
+            }
         }
         #undef DISPATCH_AR_WIDE_V2
         return;
