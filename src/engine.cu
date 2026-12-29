@@ -287,6 +287,9 @@ NemoChonkEngine::~NemoChonkEngine() {
         tp_.send_cmd(hdr);
     }
     tp_.shutdown();
+    if (main_stream_) cudaStreamSynchronize(main_stream_);
+    if (moe_stream_)  cudaStreamSynchronize(moe_stream_);
+    if (rdma_stream_) cudaStreamSynchronize(rdma_stream_);
     for (auto& kv : trunk_graphs_) {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     }
@@ -734,11 +737,22 @@ void NemoChonkEngine::allocate_scratchpads() {
             alloc(static_cast<size_t>(scratch_.vision_img_idx_cap) * sizeof(int)));
     }
 
+    if (deterministic_) {
+        const int det_max_split_k = cfg.is_flash() ? 14 : 8;
+        if (!alloc_moe_deterministic_workspace(
+                scratch_.moe_det_ws, /*max_T_small=*/32, /*max_T_rowmajor=*/1,
+                /*max_T_prefill=*/B, cfg.moe_top_k, cfg.moe_latent_dim, det_max_split_k)) {
+            throw std::runtime_error("Failed to allocate deterministic MoE workspace");
+        }
+        scratch_.total_bytes += scratch_.moe_det_ws.allocated_bytes;
+    }
+
     std::printf("[engine] Allocated reusable scratchpads (max_batch=%d, max_slots=%zu): %.2f MiB\n",
                 B, slots_.size(), scratch_.total_bytes / (1024.0 * 1024.0));
 }
 
 void NemoChonkEngine::free_scratchpads() {
+    free_moe_deterministic_workspace(scratch_.moe_det_ws);
     for (void* p : scratch_.allocs) {
         if (p) cudaFree(p);
     }
@@ -751,6 +765,21 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    {
+        bool env_det_present = false, env_det_val = false;
+        bool env_pfx_present = false, env_pfx_val = false;
+        std::string env_err;
+        if (!parse_strict_bool_env("NC_DETERMINISTIC", &env_det_present, &env_det_val, &env_err)) {
+            std::fprintf(stderr, "[engine] Error: %s\n", env_err.c_str());
+            return false;
+        }
+        if (!parse_strict_bool_env("NC_PREFIX_CACHE", &env_pfx_present, &env_pfx_val, &env_err)) {
+            std::fprintf(stderr, "[engine] Error: %s\n", env_err.c_str());
+            return false;
+        }
+        deterministic_    = rt.deterministic || (env_det_present && env_det_val);
+        use_prefix_cache_ = env_pfx_present ? env_pfx_val : !deterministic_;
+    }
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
@@ -994,6 +1023,24 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     if (const char* e = std::getenv("NC_MOE_PREFILL_QMMA")) {
         moe_qmma_flag = (std::atoi(e) != 0) ? 1 : 0;
     }
+    weights_.rt.deterministic = deterministic_;
+    if (deterministic_) {
+        const auto& c = weights_.cfg;
+        const bool valid_l = (c.moe_latent_dim == 768 || c.moe_latent_dim == 1536);
+        const bool valid_h = (c.moe_expert_hidden_dim > 0 && (c.moe_expert_hidden_dim % 32) == 0);
+        if (c.moe_top_k != 10 || !valid_l || !valid_h || c.moe_num_experts < 10 || c.moe_num_experts > 512) {
+            std::fprintf(stderr,
+                         "[engine] Error: --deterministic unsupported MoE profile (top_k=%d, L=%d, H=%d, E=%d; "
+                         "requires top_k=10, L in {768,1536}, H>0 multiple of 32, 10<=E<=512)\n",
+                         c.moe_top_k, c.moe_latent_dim, c.moe_expert_hidden_dim, c.moe_num_experts);
+            return false;
+        }
+        if (use_prefix_cache_) {
+            std::fprintf(stderr,
+                         "[engine] Warning: NC_PREFIX_CACHE=1 with --deterministic weakens cold-vs-cached "
+                         "reproducibility (prefill GEMM vs cached suffix GEMV divergence).\n");
+        }
+    }
     set_moe_prefill_qmma_default(moe_qmma_flag != 0);
     // Track A on GB10 (24 MiB L2): NEVER pin persisting L2 (starves BF16 cuBLAS GEMMs!).
     // Track A cohorts (cohort_rows>0) also hurt due to wave quantization across 512 experts, so keep 0.
@@ -1023,7 +1070,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         (moe_qmma_flag << 8) |
         ((static_cast<uint32_t>(weights_.rt.gdp_quant) & 0x7u) << 12) |
         ((static_cast<uint32_t>(weights_.rt.trunk_quant) & 0x7u) << 15) |
-        ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18));
+        ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18) |
+        ((deterministic_ ? 1u : 0u) << 21));
 
     if (is_flash_tp) {
         weights_.rt.enable_rdma_mesh        = tp_.rdma_active();
@@ -1089,8 +1137,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         enable_sharded_moe_pre_             = false;
         enable_dist_stoch_verify_           = false;
         rdma_l2pf_bytes_                    = 0u;
-        std::printf("[engine] Model Profile: %s (TP=%d) | Nano TP=1 fast paths active.\n",
-                    weights_.cfg.profile_name(), rt.tp_world);
+        std::printf("[engine] Model Profile: %s (TP=%d) | Nano TP=1 fast paths active (det=%d, prefix_cache=%d).\n",
+                    weights_.cfg.profile_name(), rt.tp_world, deterministic_ ? 1 : 0, use_prefix_cache_ ? 1 : 0);
         std::fflush(stdout);
     }
 
@@ -2287,7 +2335,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
         T, weights_.cfg.clamp_scale, stream,
         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
         scratch_.moe_gather_idx, scratch_.moe_gather_wt,
-        /*skip_f32_to_bf16=*/false, out_deferred_og10);
+        /*skip_f32_to_bf16=*/false, out_deferred_og10,
+        deterministic_ ? &scratch_.moe_det_ws : nullptr);
 }
 
 static inline LinearWeight slice_fitq_linear_rows(const LinearWeight& W, int row0, int nr) {
@@ -2406,7 +2455,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
         moe.experts, scratch_.moe_inter, scratch_.moe_accum_f32, scratch_.moe_latent_o,
         T, weights_.cfg.clamp_scale, stream,
         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
-        scratch_.moe_gather_idx, scratch_.moe_gather_wt, skip_f32_to_bf16);
+        scratch_.moe_gather_idx, scratch_.moe_gather_wt, skip_f32_to_bf16, nullptr,
+        deterministic_ ? &scratch_.moe_det_ws : nullptr);
 }
 
 void NemoChonkEngine::run_routed_moe_post_ar(
@@ -2695,7 +2745,7 @@ bool NemoChonkEngine::run_lm_head_draft_dist(
         scratch_.logits_local_f32, B_d, cols_local, global_col_off, max_local_k,
         d_descs, scratch_.pv_scratch.tile_max,
         scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
-        main_stream_);
+        main_stream_, deterministic_);
     launch_rdma_dist_draft_allgather(
         tp_.rdma_dev(), scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
         B_d, max_local_k, SPARSE_DRAFT_MAX_K,
@@ -3323,7 +3373,8 @@ void NemoChonkEngine::forward_trunk_range(
                         T, cfg.clamp_scale, moe_stream_,
                         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
                         scratch_.moe_gather_idx, scratch_.moe_gather_wt, false,
-                        try_overlap_red_sh ? &deferred_og10 : nullptr);
+                        try_overlap_red_sh ? &deferred_og10 : nullptr,
+                        deterministic_ ? &scratch_.moe_det_ws : nullptr);
                     precomputed_shortcut_block = -1;
                     NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, moe_stream_));
 
@@ -3598,7 +3649,8 @@ void NemoChonkEngine::forward_trunk_range(
                         blk.moe.experts, scratch_.moe_inter, scratch_.moe_accum_f32, scratch_.moe_latent_o,
                         T, cfg.clamp_scale, moe_stream_,
                         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
-                        scratch_.moe_gather_idx, scratch_.moe_gather_wt);
+                        scratch_.moe_gather_idx, scratch_.moe_gather_wt, false, nullptr,
+                        deterministic_ ? &scratch_.moe_det_ws : nullptr);
                     precomputed_shortcut_block = -1;
                 } else {
                     NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
@@ -6919,7 +6971,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                 scratch_.logits_local_f32, B_d, cols_local, global_col_off, max_local_k,
                 d_descs, scratch_.pv_scratch.tile_max,
                 scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
-                main_stream_);
+                main_stream_, deterministic_);
             launch_rdma_dist_draft_allgather(
                 tp_.rdma_dev(), scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
                 B_d, max_local_k, SPARSE_DRAFT_MAX_K,
@@ -7134,7 +7186,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                     scratch_.logits_local_f32, B_d, cols_local, global_col_off, max_local_k,
                     d_dd, scratch_.pv_scratch.tile_max,
                     scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
-                    main_stream_);
+                    main_stream_, deterministic_);
                 launch_rdma_dist_draft_allgather(
                     tp_.rdma_dev(), scratch_.dist_local_pairs, scratch_.dist_local_cnts, scratch_.dist_row_prop_slots,
                     B_d, max_local_k, SPARSE_DRAFT_MAX_K,
@@ -10735,7 +10787,8 @@ GenerationStats NemoChonkEngine::generate(
                         scratch_.pca_h_proj, scratch_.pca_approx,
                         scratch_.pca_short_ids, scratch_.pca_short_logits,
                         scratch_.d_sampled_tok, weights_.rt.pca_shortlist_k, main_stream_,
-                        params.temperature, params.min_p, !use_stochastic_spec, rng_step++, d_probs_slot);
+                        params.temperature, params.min_p, !use_stochastic_spec, rng_step++, d_probs_slot,
+                        deterministic_);
                 } else {
                     run_lm_head_logits(scratch_.mtp_hidden, 1, false, 1, 0);
                     launch_sample_token(scratch_.logits_f32, weights_.cfg.vocab_size,
@@ -11837,6 +11890,8 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.mtp_drafted_total       = mtp_drafted_total_.load(std::memory_order_relaxed);
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
+    m.deterministic           = deterministic_;
+    m.prefix_cache            = use_prefix_cache_;
     return m;
 }
 
@@ -12023,7 +12078,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        if (use_prefix_cache_ && sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -12165,7 +12220,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 bool best_use_gen = false;
                 int best_global_idx = -1;
 
-                prefix_cache_queries_.fetch_add(1, std::memory_order_relaxed);
+                if (use_prefix_cache_) {
+                    prefix_cache_queries_.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (paged_kv_enabled_) {
                     // Round 7 Frontier 1: Cross-Slot Global GDP-Aware Prefix Sharing!
                     uint64_t oldest_lru = UINT64_MAX;
@@ -12176,21 +12233,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         }
                     }
                     const int req_plen = static_cast<int>(req.prompt_ids.size());
-                    for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
-                        const auto& gp = global_prefixes_[gi];
-                        if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
-                        if (gp.len > best_len &&
-                            checkpoint_matches(gp, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
-                            best_len = gp.len;
-                            best_global_idx = gi;
-                        }
-                        // Round 18 P2: Track longest common token prefix across stored checkpoints
-                        // so balanced large-chunk prefill dynamically publishes a reusable shared-prefix boundary.
-                        const int lim = std::min(gp.len, req_plen);
-                        if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
-                            int lcp = 0;
-                            while (lcp < lim && gp.tokens[lcp] == req.prompt_ids[lcp]) ++lcp;
-                            if (lcp > best_lcp) best_lcp = lcp;
+                    if (use_prefix_cache_) {
+                        for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
+                            const auto& gp = global_prefixes_[gi];
+                            if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
+                            if (gp.len > best_len &&
+                                checkpoint_matches(gp, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
+                                best_len = gp.len;
+                                best_global_idx = gi;
+                            }
+                            // Round 18 P2: Track longest common token prefix across stored checkpoints
+                            // so balanced large-chunk prefill dynamically publishes a reusable shared-prefix boundary.
+                            const int lim = std::min(gp.len, req_plen);
+                            if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
+                                int lcp = 0;
+                                while (lcp < lim && gp.tokens[lcp] == req.prompt_ids[lcp]) ++lcp;
+                                if (lcp > best_lcp) best_lcp = lcp;
+                            }
                         }
                     }
                 } else {
@@ -12203,17 +12262,19 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             oldest_lru = st.last_used_seq;
                             lru_slot = s;
                         }
-                        if (checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
-                            st.gen_ckpt.len > best_len) {
-                            best_len = st.gen_ckpt.len;
-                            best_slot = s;
-                            best_use_gen = true;
-                        }
-                        if (checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
-                            st.prompt_ckpt.len > best_len) {
-                            best_len = st.prompt_ckpt.len;
-                            best_slot = s;
-                            best_use_gen = false;
+                        if (use_prefix_cache_) {
+                            if (checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                                st.gen_ckpt.len > best_len) {
+                                best_len = st.gen_ckpt.len;
+                                best_slot = s;
+                                best_use_gen = true;
+                            }
+                            if (checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                                st.prompt_ckpt.len > best_len) {
+                                best_len = st.prompt_ckpt.len;
+                                best_slot = s;
+                                best_use_gen = false;
+                            }
                         }
                     }
                     chosen_slot = (best_slot >= 0) ? best_slot : lru_slot;
@@ -12716,7 +12777,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             pfx_spans.push_back(sp);
                         }
                     }
-                    if (!straddles_img) {
+                    if (use_prefix_cache_ && !straddles_img) {
                         flush_gdp_pending(pf_slot);
                         const __nv_bfloat16* chunk_last_h =
                             scratch_.final_hidden + static_cast<size_t>(cur_len - 1) * weights_.cfg.dim;
@@ -12737,14 +12798,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess.d_mtp_hidden, last_h, weights_.cfg.dim * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToDevice, main_stream_));
                     flush_gdp_pending(pf_slot);
-                    if (paged_kv_enabled_) {
-                        publish_global_prefix(pf_slot, sess.committed_tokens, sess.image_spans,
-                                              sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
-                    } else {
-                        st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
-                                           sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                           weights_.cfg.dim, main_stream_, prefill_numeric_mode_tag_);
+                    if (use_prefix_cache_) {
+                        if (paged_kv_enabled_) {
+                            publish_global_prefix(pf_slot, sess.committed_tokens, sess.image_spans,
+                                                  sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                                  true, lru_clock++, main_stream_);
+                        } else {
+                            st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
+                                               sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                               weights_.cfg.dim, main_stream_, prefill_numeric_mode_tag_);
+                        }
                     }
                 } else {
                     last_h = sess.d_mtp_hidden;
@@ -13028,14 +13091,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.prefill_pos += rem;
 
                     flush_gdp_pending(s);
-                    if (paged_kv_enabled_) {
-                        publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
-                                              sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                              true, lru_clock++, main_stream_);
-                    } else {
-                        st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
-                                           sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
-                                           D, main_stream_, prefill_numeric_mode_tag_);
+                    if (use_prefix_cache_) {
+                        if (paged_kv_enabled_) {
+                            publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
+                                                  sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                                  true, lru_clock++, main_stream_);
+                        } else {
+                            st.save_checkpoint(st.prompt_ckpt, sess.committed_tokens, sess.image_spans,
+                                               sess.d_mtp_hidden, sess.mtp_synced && (max_mtp_k > 0),
+                                               D, main_stream_, prefill_numeric_mode_tag_);
+                        }
                     }
                 }
 
@@ -14429,19 +14494,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 weights_.pca_draft_head, weights_.lm_head,
                                 d_dd_d, env_pca_k,
                                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
-                                scratch_.draft_arena, scratch_.d_verify_window, main_stream_, nullptr);
+                                scratch_.draft_arena, scratch_.d_verify_window, main_stream_, nullptr,
+                                deterministic_);
                         } else if (head_mode == 1) {
                             launch_linear_f32_out(scratch_.mtp_hidden, weights_.lm_head_draft,
                                                   scratch_.logits_f32, B_d, main_stream_);
                             launch_dense_logits_to_sparse_draft(
                                 scratch_.logits_f32, B_d, V, d_dd_d,
-                                scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_);
+                                scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
+                                deterministic_);
                         } else {
                             launch_linear_f32_out(scratch_.mtp_hidden, weights_.lm_head,
                                                   scratch_.logits_f32, B_d, main_stream_);
                             launch_dense_logits_to_sparse_draft(
                                 scratch_.logits_f32, B_d, V, d_dd_d,
-                                scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_);
+                                scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
+                                deterministic_);
                         }
                         NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
                         cudaGraphExec_t exec = nullptr;
@@ -14492,7 +14560,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 d_dd_d, env_pca_k,
                                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                                 scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
-                                want_stop_gate ? scratch_.d_draft_stats : nullptr);
+                                want_stop_gate ? scratch_.d_draft_stats : nullptr,
+                                deterministic_);
                         } else if (has_mxfp4_draft) {
                             if (all_greedy_d && run_lm_head_argmax(scratch_.mtp_hidden, B_d, true, 1, 0, scratch_.d_sampled_tok)) {
                                 launch_scatter_greedy_draft_tokens(
@@ -14504,7 +14573,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 run_lm_head_logits(scratch_.mtp_hidden, B_d, true, 1, 0);
                                 launch_dense_logits_to_sparse_draft(
                                     scratch_.logits_f32, B_d, V, d_dd_d,
-                                    scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_);
+                                    scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
+                                    deterministic_);
                                 all_gpu_drafts_synced = false;
                             }
                         } else {
@@ -14518,7 +14588,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 run_lm_head_logits(scratch_.mtp_hidden, B_d, false, 1, 0);
                                 launch_dense_logits_to_sparse_draft(
                                     scratch_.logits_f32, B_d, V, d_dd_d,
-                                    scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_);
+                                    scratch_.pv_scratch, scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
+                                    deterministic_);
                                 all_gpu_drafts_synced = false;
                             }
                         }
