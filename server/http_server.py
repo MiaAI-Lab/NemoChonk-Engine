@@ -590,6 +590,15 @@ class EngineClient:
                     yield ev
 
 
+def _as_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     max_slots = max(1, int(h.get("max_slots", 1)))
     max_seq = max(1, int(h.get("max_seq_len", 1048576)))
@@ -606,6 +615,17 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     mtp_d = int(h.get("mtp_drafted_total", 0))
     mtp_a = int(h.get("mtp_accepted_total", 0))
     copy_a = int(h.get("copy_draft_accepted_total", 0))
+    prefill_us = _as_nonneg_int(h.get("gpu_prefill_us_total", 0))
+    raw_decode_us = h.get("gpu_decode_us_by_b")
+    if isinstance(raw_decode_us, (list, tuple)):
+        decode_us = [_as_nonneg_int(x) for x in raw_decode_us[:16]]
+        decode_us.extend([0] * (16 - len(decode_us)))
+    else:
+        decode_us = [0] * 16
+    idle_us = _as_nonneg_int(h.get("gpu_idle_us_total", 0))
+    overhead_us = _as_nonneg_int(h.get("gpu_overhead_us_total", 0))
+    graph_capture_us = _as_nonneg_int(h.get("graph_capture_us_total", 0))
+    graph_capture_count = _as_nonneg_int(h.get("graph_capture_count_total", 0))
     lbl = f'model_name="{model_name}"'
     lines = [
         "# HELP nemochonk_up Engine health status (1=up).",
@@ -654,6 +674,30 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# TYPE nemochonk_max_slots gauge",
         f"nemochonk_max_slots{{{lbl}}} {max_slots}",
     ]
+    lines.extend([
+        "# HELP nemochonk_gpu_prefill_seconds_total Cumulative host wall time enclosing scheduler prefill phases (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_prefill_seconds_total counter",
+        f"nemochonk_gpu_prefill_seconds_total{{{lbl}}} {prefill_us / 1e6}",
+        "# HELP nemochonk_gpu_decode_seconds_total Cumulative host wall time enclosing scheduler decode phases by batch size (not CUDA-event kernel time).",
+        "# TYPE nemochonk_gpu_decode_seconds_total counter",
+    ])
+    for i, us in enumerate(decode_us):
+        batch = str(i + 1) if i < 15 else "16+"
+        lines.append(f'nemochonk_gpu_decode_seconds_total{{{lbl},batch="{batch}"}} {us / 1e6}')
+    lines.extend([
+        "# HELP nemochonk_gpu_idle_seconds_total Cumulative host wall time spent idle in the scheduler loop.",
+        "# TYPE nemochonk_gpu_idle_seconds_total counter",
+        f"nemochonk_gpu_idle_seconds_total{{{lbl}}} {idle_us / 1e6}",
+        "# HELP nemochonk_gpu_overhead_seconds_total Cumulative host wall time spent on scheduler overhead between phases.",
+        "# TYPE nemochonk_gpu_overhead_seconds_total counter",
+        f"nemochonk_gpu_overhead_seconds_total{{{lbl}}} {overhead_us / 1e6}",
+        "# HELP nemochonk_graph_capture_seconds_total Cumulative host wall time spent capturing CUDA graphs (non-additive subset of decode/prefill wall time).",
+        "# TYPE nemochonk_graph_capture_seconds_total counter",
+        f"nemochonk_graph_capture_seconds_total{{{lbl}}} {graph_capture_us / 1e6}",
+        "# HELP nemochonk_graph_capture_total Cumulative graph capture count.",
+        "# TYPE nemochonk_graph_capture_total counter",
+        f"nemochonk_graph_capture_total{{{lbl}}} {graph_capture_count}",
+    ])
     return "\n".join(lines) + "\n"
 
 

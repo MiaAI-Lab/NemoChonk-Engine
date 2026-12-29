@@ -63,8 +63,9 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay
-PY_TESTS    := tests/test_build_pca_head_fq6.py
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_time_accounting
+PY_STDLIB_TESTS := tests/test_metrics_accounting.py
+PY_TESTS         := tests/test_build_pca_head_fq6.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -112,6 +113,8 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 test-host: $(HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
 	@PY="$(PYTHON)"; [ -x .venv/bin/python3 ] && PY=".venv/bin/python3"; \
+	echo "$(PY_STDLIB_TESTS)"; \
+	"$$PY" -m unittest -q $(PY_STDLIB_TESTS); \
 	if "$$PY" -c "import numpy" 2>/dev/null; then \
 		echo "$(PY_TESTS)"; \
 		"$$PY" -m unittest -q $(PY_TESTS); \

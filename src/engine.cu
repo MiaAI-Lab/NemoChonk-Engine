@@ -7088,6 +7088,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_body();
@@ -7305,6 +7306,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_chain();
@@ -7548,6 +7550,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = trunk_graphs_.find(gkey);
         if (it == trunk_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_tv();
@@ -8082,6 +8085,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
 
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
+        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         auto capture_mtp_step = [&](int d_abs) -> cudaGraph_t {
             cudaGraph_t cap = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -8323,6 +8327,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         const uint64_t tkey = nc::fused_trunk_graph_key(1, R, long_ctx);
         auto tit = fused_spec_trunk_graphs_.find(tkey);
         if (tit == fused_spec_trunk_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t g_tv = capture_trunk_verify(R);
             cudaGraphExec_t tex = nullptr;
             NC_CUDA_CHECK(cudaGraphInstantiate(&tex, g_tv, nullptr, nullptr, 0));
@@ -9171,6 +9176,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
+        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         const int dim = cfg.dim;
 
         auto capture_mtp_wave = [&](int d_abs, int m_act, bool scatter_after) -> cudaGraph_t {
@@ -9400,6 +9406,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         const uint64_t tkey = nc::fused_trunk_graph_key(B, R, long_ctx);
         auto tit = fused_spec_trunk_graphs_.find(tkey);
         if (tit == fused_spec_trunk_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t g_tv = capture_trunk_verify_multi(R);
             cudaGraphExec_t tex = nullptr;
             instantiate_fitq2_tp4_trunk_graph(g_tv, R, &tex);
@@ -9661,6 +9668,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 1ULL : 0ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 emit_trunk_dev_kernels(num_lanes, max_rows, total_rows, long_ctx,
@@ -9765,6 +9773,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 0x81ULL : 0x80ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
@@ -10486,6 +10495,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
                         static_cast<uint64_t>(total_rows);
         auto cit = mtp_cache_only_graphs_.find(ckey);
         if (cit == mtp_cache_only_graphs_.end()) {
+            ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             emit_mtp_cache_only_dev_kernels(num_lanes, max_rows, total_rows, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_CATCHUP_SLOT);
@@ -12239,6 +12249,14 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.mtp_drafted_total       = mtp_drafted_total_.load(std::memory_order_relaxed);
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
+    m.gpu_prefill_us_total    = gpu_prefill_us_total_.load(std::memory_order_relaxed);
+    for (int i = 0; i < GPU_DECODE_BUCKETS; ++i) {
+        m.gpu_decode_us_by_b[i] = gpu_decode_us_by_b_[i].load(std::memory_order_relaxed);
+    }
+    m.gpu_idle_us_total       = gpu_idle_us_total_.load(std::memory_order_relaxed);
+    m.gpu_overhead_us_total   = gpu_overhead_us_total_.load(std::memory_order_relaxed);
+    m.graph_capture_us_total  = graph_capture_us_total_.load(std::memory_order_relaxed);
+    m.graph_capture_count_total = graph_capture_count_total_.load(std::memory_order_relaxed);
     return m;
 }
 
@@ -12272,6 +12290,7 @@ static void constrain_header(const ToolHeader& header, float* row, int vocab, cu
 }
 
 void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
+    auto t_chain = std::chrono::steady_clock::now();
     struct ActiveSession {
         int slot_id = -1;
         ConcurrentRequest req;
@@ -12470,7 +12489,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     int prefill_rr = 0;
 
+    auto mark_overhead = [&](std::chrono::steady_clock::time_point t) {
+        add_us(gpu_overhead_us_total_, elapsed_us(t_chain, t));
+        t_chain = t;
+    };
+    auto mark_prefill = [&](std::chrono::steady_clock::time_point t0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        add_us(gpu_prefill_us_total_, elapsed_us(t0, t1));
+        t_chain = t1;
+        return t1;
+    };
+    auto mark_idle = [&](std::chrono::steady_clock::time_point t0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        add_us(gpu_idle_us_total_, elapsed_us(t0, t1));
+        t_chain = t1;
+    };
+
     while (!stop_flag.load(std::memory_order_relaxed)) {
+        mark_overhead(std::chrono::steady_clock::now());
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
@@ -12478,9 +12514,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int s = 0; s < num_slots; ++s) if (active[s]) n_active++;
 
             if (n_active == 0 && pending_queue_.empty()) {
+                const auto t_idle0 = std::chrono::steady_clock::now();
+                mark_overhead(t_idle0);
                 queue_cv_.wait(lk, [&]() {
                     return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
                 });
+                mark_idle(t_idle0);
                 if (stop_flag.load(std::memory_order_relaxed)) break;
 
                 // Round 8 W1A: Adaptive burst coalescing for simultaneous short-prompt arrivals!
@@ -12507,20 +12546,26 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     auto t_first = std::chrono::steady_clock::now();
                     if (pending_queue_.size() == 1) {
                         auto dl1 = t_first + std::chrono::milliseconds(env_pf_coalesce_ms);
+                        const auto t_idle0 = std::chrono::steady_clock::now();
+                        mark_overhead(t_idle0);
                         queue_cv_.wait_until(lk, dl1, [&]() {
                             return stop_flag.load(std::memory_order_relaxed) ||
                                    static_cast<int>(pending_queue_.size()) >= 2;
                         });
+                        mark_idle(t_idle0);
                     }
                     if (!stop_flag.load(std::memory_order_relaxed) &&
                         pending_queue_.size() >= 2 &&
                         static_cast<int>(pending_queue_.size()) < num_slots)
                     {
                         auto dl2 = t_first + std::chrono::milliseconds(std::min(14, env_pf_coalesce_ms * 6));
+                        const auto t_idle0 = std::chrono::steady_clock::now();
+                        mark_overhead(t_idle0);
                         queue_cv_.wait_until(lk, dl2, [&]() {
                             return stop_flag.load(std::memory_order_relaxed) ||
                                    static_cast<int>(pending_queue_.size()) >= num_slots;
                         });
+                        mark_idle(t_idle0);
                     }
                     if (stop_flag.load(std::memory_order_relaxed)) break;
                 }
@@ -13103,6 +13148,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 auto& sess = *active[vis_cursor.slot_id];
                 const auto& vc = vision_cfg_;
                 auto t_vq0 = std::chrono::steady_clock::now();
+                mark_overhead(t_vq0);
                 const bool drain_vision = (cnt_decoding == 0) || !env_vision_cursor || remote_vision_;
                 while (vis_cursor.active) {
                     size_t img_idx = sess.uncached_img_indices[vis_cursor.img_list_pos];
@@ -13146,7 +13192,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (cnt_decoding > 0) {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                    double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vq0).count();
+                }
+                const auto t_vq1 = mark_prefill(t_vq0);
+                if (cnt_decoding > 0) {
+                    double q_ms = std::chrono::duration<double, std::milli>(t_vq1 - t_vq0).count();
                     adm_credit_ms -= q_ms;
                 }
                 ran_adm_quantum = true;
@@ -13314,6 +13363,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             set_moe_prefill_allow_persist_l2((cnt_decoding == 0) && (!tp_.active() || ((prefill_numeric_mode_tag_ & 0x100u) != 0)));
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pf_cursor.pos) : nullptr;
             auto t_pq0 = std::chrono::steady_clock::now();
+            mark_overhead(t_pq0);
             forward_trunk_range(
                 scratch_.cursor_d_tokens, pf_cursor.cur_len,
                 pf_cursor.next_block, pf_cursor.next_block + step_blocks,
@@ -13332,7 +13382,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             if (cnt_decoding > 0) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+            }
+            const auto t_pq1 = mark_prefill(t_pq0);
+            if (cnt_decoding > 0) {
+                double q_ms = std::chrono::duration<double, std::milli>(t_pq1 - t_pq0).count();
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = slice_is_small ? pf_cls_r_small : pf_cls_r;
@@ -13404,6 +13457,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ran_packed_prefill = true;
                 ran_adm_quantum = true;
                 auto t_pk0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pk0);
                 prefill_rr = (packed_slots.back() + 1) % num_slots;
                 const int B_pf = static_cast<int>(packed_slots.size());
                 const int D = weights_.cfg.dim;
@@ -13559,6 +13613,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
 
                 auto t1 = std::chrono::steady_clock::now();
+                add_us(gpu_prefill_us_total_, elapsed_us(t_pk0, t1));
+                t_chain = t1;
                 if (cnt_decoding > 0) {
                     adm_credit_ms -= std::chrono::duration<double, std::milli>(t1 - t_pk0).count();
                 }
@@ -13873,6 +13929,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
                 auto t_pq0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pq0);
                 forward_trunk_range(
                     scratch_.cursor_d_tokens, cur_len, 0, step_blocks,
                     scratch_.cursor_wide_streams, false, scratch_.final_hidden,
@@ -13891,7 +13948,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     pf_cursor.ema_block_ms       = init_blk_ms;
                 }
                 NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                double q_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pq0).count();
+                const auto t_pq1 = mark_prefill(t_pq0);
+                double q_ms = std::chrono::duration<double, std::milli>(t_pq1 - t_pq0).count();
                 adm_credit_ms -= q_ms;
                 if (use_pf_cur_v2) {
                     double* cls_r_upd = start_small_cursor ? pf_cls_r_small : pf_cls_r;
@@ -13923,6 +13981,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
             } else if (cur_len > 0) {
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pf0);
                 NC_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_.d_tokens, sess.req.prompt_ids.data() + pos,
                     static_cast<size_t>(cur_len) * sizeof(int),
@@ -13931,8 +13991,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
                               chunk_img_idx, sess.d_all_img_embeds, pf_slot);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, cur_len, next_chunk_is_last);
+                mark_prefill(t_pf0);
             } else if (cur_len == 0) {
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                mark_overhead(t_pf0);
                 finish_single_prefill_chunk(pf_slot, scratch_.d_tokens, pos, 0, false);
+                mark_prefill(t_pf0);
             }
         }
 
@@ -14267,6 +14331,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return e ? (std::atoi(e) != 0) : false;
         }();
         auto t_prof_0 = std::chrono::steady_clock::now();
+        mark_overhead(t_prof_0);
 
         // Landmine #4 guard: for B=1 adaptive speculation or Round 6 conditional super-graph, pre-reserve KV pages!
         static const bool env_v6_cond_graph = []() {
@@ -15121,6 +15186,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                     (long_ctx_mtp ? 1ULL : 0ULL);
                     auto mit = mtp_draft_graphs_.find(mkey);
                     if (mit == mtp_draft_graphs_.end()) {
+                        ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                         cudaGraph_t graph = nullptr;
                         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
@@ -15412,6 +15478,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             (env_block_verify ? 1ULL : 0ULL);
             auto eit = ext_trunk_graphs_.find(ekey);
             if (eit == ext_trunk_graphs_.end()) {
+                ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
@@ -15980,6 +16047,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
         }
         auto t_prof_end = std::chrono::steady_clock::now();
+        add_us(gpu_decode_us_by_b_[decode_batch_bucket(B)], elapsed_us(t_prof_0, t_prof_end));
+        t_chain = t_prof_end;
         {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
             if (env_adm_credit_pct >= 100) {
@@ -16011,6 +16080,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     }
 
     for (int s = 0; s < num_slots; ++s) finish_session(s);
+    add_us(gpu_overhead_us_total_, elapsed_us(t_chain, std::chrono::steady_clock::now()));
 }
 
 void NemoChonkEngine::run_tp_worker_loop() {

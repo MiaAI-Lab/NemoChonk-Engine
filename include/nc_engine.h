@@ -13,6 +13,7 @@
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
+#include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
 #include "nc_tp.h"
 #include "nc_types.h"
@@ -66,6 +67,12 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    uint64_t gpu_prefill_us_total    = 0;
+    uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
+    uint64_t gpu_idle_us_total       = 0;
+    uint64_t gpu_overhead_us_total   = 0;
+    uint64_t graph_capture_us_total  = 0;
+    uint64_t graph_capture_count_total = 0;
 };
 
 struct SpecLane {
@@ -481,6 +488,12 @@ private:
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
+    std::atomic<uint64_t> gpu_prefill_us_total_{0};
+    std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
+    std::atomic<uint64_t> gpu_idle_us_total_{0};
+    std::atomic<uint64_t> gpu_overhead_us_total_{0};
+    std::atomic<uint64_t> graph_capture_us_total_{0};
+    std::atomic<uint64_t> graph_capture_count_total_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
