@@ -19,6 +19,54 @@ namespace nc {
 
 static_assert(PREFILL_PAGE_TOKENS == KV_PAGE_TOKENS, "Prefill chunking must use the KV page size");
 
+constexpr int DSA_SHARED8_MAX_Q = 16;
+struct DsaSharedSpan8 {
+    const uint32_t* page_table;
+    const uint8_t*  idx_cache;
+    int32_t tile_begin, tile_end, tile_prefix_end, n_q;
+    int32_t q_row[DSA_SHARED8_MAX_Q];
+    int32_t q_lim[DSA_SHARED8_MAX_Q];
+};
+struct DsaSharedPlan8 {
+    static constexpr int MAX_SPANS = 64;
+    int32_t use_shared, num_spans, total_tiles, _pad;
+    DsaSharedSpan8 spans[MAX_SPANS];
+};
+
+void launch_dsa_indexer_score_topk_lanes_dev_tp2(
+    const uint8_t* q_fp8,
+    const float* weights,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    bool long_ctx,
+    float* score_scratch,
+    int32_t* topk_indices,
+    int topk,
+    cudaStream_t stream,
+    int total_rows,
+    const DsaSharedPlan8* d_shared_plan8,
+    int dsa_n_heads);
+
+void launch_sparse_mqa_fp8_attn_lanes_dev_tp2(
+    const __nv_bfloat16* qkv,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    const int32_t* topk_indices,
+    __nv_bfloat16* out,
+    int topk,
+    cudaStream_t stream,
+    bool long_ctx,
+    int total_rows,
+    int n_heads);
+
+static constexpr int DSA_PLAN8_SLOTS = 7;
+static DsaSharedPlan8* g_dsa_shared_plan8 = nullptr;
+static DsaSharedPlan8* g_h_pin_dsa_shared_plan8 = nullptr;
+static cudaEvent_t g_plan8_done_ev[DSA_PLAN8_SLOTS] = {};
+static bool g_plan8_ev_ready[DSA_PLAN8_SLOTS] = {};
+static bool g_plan8_ev_recorded[DSA_PLAN8_SLOTS] = {};
+static thread_local const DsaSharedPlan8* g_emit_shared_plan8 = nullptr;
+
 extern int g_tp_recv_spin;
 
 // ============================================================================
@@ -388,13 +436,14 @@ void NemoChonkEngine::allocate_scratchpads() {
     const int max_ffn_d  = std::max({dense_H_loc, cfg.local_moe_shared_hidden(tp), D});
 
     const int max_slots_i     = std::max(1, static_cast<int>(slots_.size()));
-    const int max_logits_rows = 32;
-    const int max_win_slots   = std::max(32, max_slots_i * Scratchpad::WIN_STRIDE);
-    const size_t max_draft_prob_rows = 4ULL;
-
     const bool is_fitq2_model = (weights_.lm_head.mode == WeightQuantMode::FITQ2);
+    const bool is_fitq2_tp2   = is_fitq2_model && (tp == 2) && (cfg.dsa_n_heads == 8);
     const bool is_fitq2_tp4   = is_fitq2_model && (tp == 4);
     const bool is_fitq2_tp24  = is_fitq2_model && (tp == 2 || tp == 4);
+    const int decode_row_cap   = is_fitq2_tp2 ? 64 : 32;
+    const int max_logits_rows = decode_row_cap;
+    const int max_win_slots   = std::max(32, max_slots_i * Scratchpad::WIN_STRIDE);
+    const size_t max_draft_prob_rows = 4ULL;
     const bool env_tp2_scratch_opt = []() {
         const char* e = std::getenv("NC_FITQ2_TP2_SCRATCH_OPT");
         return e ? (std::atoi(e) != 0) : true;
@@ -519,7 +568,7 @@ void NemoChonkEngine::allocate_scratchpads() {
         scratch_.idx_topk       = static_cast<int32_t*>(alloc(static_cast<size_t>(idx_q_rows) * cfg.dsa_topk * sizeof(int32_t)));
     }
     scratch_.idx_weights    = static_cast<float*>(alloc(static_cast<size_t>(B) * dsa_h * sizeof(float)));
-    scratch_.max_score_rows = 32;
+    scratch_.max_score_rows = decode_row_cap;
     scratch_.idx_scores     = static_cast<float*>(alloc(static_cast<size_t>(scratch_.max_score_rows) * weights_.rt.max_seq_len * sizeof(float)));
 
     const int router_rows   = fitq2_tp4_seq ? fitq2_own_cap : B;
@@ -528,7 +577,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.moe_topk_weights  = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
     scratch_.moe_latent_in     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
     // Round 21 Bet 1: FITQ2 MoE uses INT8 inter_i8 (1 B/elem) and int32_t tok_to_slot (4 B/slot) in moe_x_grouped;
-    // keep >= 32-row BF16 floor for MTP MXFP4 decode (T<=32). Reclaims ~427 MiB at MAX_BATCH=9216..10240!
+    // keep a 32-row BF16 floor for MTP/small-batch MXFP4 decode; TP2 long decode allows up to
+    // decode_row_cap rows (64 for FITQ2 TP2 8H; same 2.19 MiB INT8 extent as 32-row BF16 on Flash).
     const size_t moe_inter_bytes = is_fitq2_model
         ? std::max<size_t>(static_cast<size_t>(B) * cfg.moe_top_k * moe_H_loc,
                            32ULL * cfg.moe_top_k * moe_H_loc * 2)
@@ -541,12 +591,13 @@ void NemoChonkEngine::allocate_scratchpads() {
     size_t moe_inter_alloc_bytes = moe_inter_bytes;
     size_t tp2_off_ro = 0, tp2_off_fh = 0, tp2_off_sao = 0, tp2_off_iqn = 0, tp2_off_itk = 0, tp2_off_iqr = 0, tp2_off_iqf = 0;
     if (fitq2_tp2_alias) {
-        // Round 30 Bet 2: Disjoint alias pool inside moe_inter (saves ~416 MiB at B=8192 with 0 decode overlap hazard!).
-        // Decode (T<=32): moe_inter uses [0..1.09 MiB), smqa_attn_out uses [2..2.25 MiB), routed_out uses [16..16.35 MiB),
-        //                 idx_q_norm/final_hidden (sequential: SMQA finishes before final readout) use [off_fh..+0.35 MiB),
-        //                 idx_topk/idx_q_raw/idx_q_fp8 sit strictly above off_fh.
-        // Prefill (T>32): SMQA (uses [off_sao..)) and MoE Win1 (uses [0..moe_inter_bytes)) never overlap;
-        //                 MoE Win2/3 routed_out ([off_ro..off_fh)) and final readout ([off_fh..)) never overlap moe_inter or each other.
+        // Round 30 Bet 2: Disjoint alias pool inside moe_inter (saves ~416 MiB at B=8192).
+        // Decode: overlap_moe_rdma runs MoE inter_i8 over [0..T*top_k*moe_H_loc) concurrently with
+        // main-stream SMQA attn_out, so off_sao is derived from decode_row_cap (64 on FITQ2 TP2 8H ->
+        // 3 MiB aligned) and checked against the real decode MoE extent. routed_out stays at 16 MiB+;
+        // idx_q_norm/final_hidden are sequential; idx_topk/idx_q_raw/idx_q_fp8 sit above off_fh.
+        // Prefill (T>32): SMQA ([off_sao..)) and MoE Win1 ([0..moe_inter_bytes)) stay temporally
+        // disjoint; Win2/3 routed_out ([off_ro..off_fh)) and final readout ([off_fh..)) are disjoint.
         const size_t ro_bytes  = static_cast<size_t>(B) * D * 2;
         const size_t fh_bytes  = static_cast<size_t>(B) * D * 2;
         const size_t sao_bytes = static_cast<size_t>(B) * smqa_q_d * 2;
@@ -554,9 +605,15 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t itk_bytes = static_cast<size_t>(B) * cfg.dsa_topk * sizeof(int32_t);
         const size_t iqr_bytes = static_cast<size_t>(B) * dsa_q_d * 2;
         const size_t iqf_bytes = static_cast<size_t>(B) * dsa_q_d;
+        const size_t decode_moe_inter_bytes =
+            static_cast<size_t>(decode_row_cap) * static_cast<size_t>(cfg.moe_top_k) *
+            static_cast<size_t>(moe_H_loc);
         tp2_off_ro  = 16ULL << 20;
         tp2_off_fh  = tp2_off_ro + al1m(ro_bytes);
-        tp2_off_sao = 2ULL << 20;
+        tp2_off_sao = al1m(std::max<size_t>(2ULL << 20, decode_moe_inter_bytes));
+        if (tp2_off_sao < decode_moe_inter_bytes) {
+            throw std::runtime_error("FITQ2 TP=2 smqa_attn_out alias offset below decode MoE inter_i8 extent");
+        }
         tp2_off_iqn = std::max(tp2_off_sao + al1m(sao_bytes), tp2_off_fh);
         tp2_off_itk = tp2_off_iqn + al1m(iqn_bytes);
         tp2_off_iqr = tp2_off_itk + al1m(itk_bytes);
@@ -682,7 +739,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.d_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc(sizeof(GdpRingLaneBatch)));
     // 7 SmqaLaneBatch slots: [0..3]=MTP d=0..3, [4]=Trunk verify, [5]=Graphed MTP catchup, [6]=B=1 MTP d=4!
     scratch_.d_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc(7ULL * sizeof(SmqaLaneBatch)));
-    scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(7ULL * sizeof(DsaSharedPlan)));
+    g_dsa_shared_plan8 = static_cast<DsaSharedPlan8*>(alloc(static_cast<size_t>(DSA_PLAN8_SLOTS) * sizeof(DsaSharedPlan8)));
 
     auto alloc_host = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -709,7 +767,14 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.h_pin_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc_host(sizeof(GdpRingLaneBatch)));
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
     scratch_.h_pin_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc_host(7ULL * sizeof(SmqaLaneBatch)));
-    scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(7ULL * sizeof(DsaSharedPlan)));
+    g_h_pin_dsa_shared_plan8 = static_cast<DsaSharedPlan8*>(alloc_host(static_cast<size_t>(DSA_PLAN8_SLOTS) * sizeof(DsaSharedPlan8)));
+    for (int i = 0; i < DSA_PLAN8_SLOTS; ++i) {
+        if (!g_plan8_ev_ready[i]) {
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&g_plan8_done_ev[i], cudaEventDisableTiming));
+            g_plan8_ev_ready[i] = true;
+        }
+    }
 
     // Round 9 W1B: Pre-allocated per-slot MTP/prev_chunk hidden buffers + 36 MiB private PrefillCursor wide_streams
     // + 17.72 MiB persistent Vision embedding slab (eliminates ALL hot-path admission cudaMalloc stalls!)
@@ -5867,6 +5932,201 @@ void NemoChonkEngine::forward_trunk_range(
     }
 }
 
+void build_dsa_shared_plan8_host(
+    const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk,
+    const std::vector<std::vector<uint32_t>>& slot_pages, bool paged_kv_enabled,
+    DsaSharedPlan8& out)
+{
+    std::memset(&out, 0, sizeof(out));
+    static const bool env_dsa_shared = []() {
+        const char* e = std::getenv("NC_DSA_SHARED_PREFIX");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    const int B = sb.num_lanes;
+    if (!env_dsa_shared || !paged_kv_enabled || B < 2 || B > SmqaLaneBatch::MAX_LANES) return;
+
+    bool eligible[SmqaLaneBatch::MAX_LANES] = {};
+    int  act_q[SmqaLaneBatch::MAX_LANES] = {};
+    int  full_pages[SmqaLaneBatch::MAX_LANES] = {};
+    int  n_active = 0;
+    bool force_fallback = false;
+
+    for (int l = 0; l < B; ++l) {
+        int R = sb.rows[l];
+        int sp = sb.start_pos[l];
+        if (R <= 0) continue;
+        int aq = 0;
+        for (int t = 0; t < R; ++t) {
+            if (sp + t + 1 > topk) aq++;
+        }
+        if (aq <= 0) continue;
+        n_active++;
+        if (aq > DSA_SHARED8_MAX_Q || sb.page_table[l] == nullptr || sb.idx_cache[l] == nullptr) {
+            force_fallback = true;
+            break;
+        }
+        int sid = lane_slot_ids[l];
+        if (sid < 0 || sid >= static_cast<int>(slot_pages.size())) {
+            force_fallback = true;
+            break;
+        }
+        const auto& pg = slot_pages[static_cast<size_t>(sid)];
+        int pages_needed = (sp + R + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        if (pg.size() < static_cast<size_t>(pages_needed)) {
+            force_fallback = true;
+            break;
+        }
+        eligible[l]   = true;
+        act_q[l]      = aq;
+        full_pages[l] = std::min(static_cast<int>(pg.size()), (sp + R) / KV_PAGE_TOKENS);
+    }
+    if (force_fallback || n_active < 2) return;
+
+    bool grouped[SmqaLaneBatch::MAX_LANES] = {};
+    int  shared_pages[SmqaLaneBatch::MAX_LANES] = {};
+    bool any_shared = false;
+
+    for (int i = 0; i < B; ++i) {
+        if (!eligible[i] || grouped[i] || full_pages[i] < 8) continue;
+        const auto& p_i = slot_pages[static_cast<size_t>(lane_slot_ids[i])];
+        int grp[SmqaLaneBatch::MAX_LANES];
+        int grp_n = 1;
+        grp[0] = i;
+        int grp_q   = act_q[i];
+        int grp_lcp = full_pages[i];
+        for (int j = i + 1; j < B; ++j) {
+            if (!eligible[j] || grouped[j] || full_pages[j] < 8) continue;
+            if (grp_q + act_q[j] > DSA_SHARED8_MAX_Q) continue;
+            if (sb.idx_cache[j] != sb.idx_cache[i]) continue;
+            const auto& p_j = slot_pages[static_cast<size_t>(lane_slot_ids[j])];
+            if (p_j.empty() || p_j[0] != p_i[0]) continue;
+            int lim = std::min(grp_lcp, full_pages[j]);
+            int lcp = 1;
+            while (lcp < lim && p_i[lcp] == p_j[lcp]) ++lcp;
+            if (lcp < 8) continue;
+            grp[grp_n++] = j;
+            grp_q += act_q[j];
+            grp_lcp = lcp;
+        }
+        if (grp_n >= 2) {
+            if (out.num_spans >= DsaSharedPlan8::MAX_SPANS) { std::memset(&out, 0, sizeof(out)); return; }
+            DsaSharedSpan8& span = out.spans[out.num_spans++];
+            span.page_table = sb.page_table[i];
+            span.idx_cache  = sb.idx_cache[i];
+            span.tile_begin = 0;
+            span.tile_end   = grp_lcp * (KV_PAGE_TOKENS >> 5);
+            span.tile_prefix_end = 0;
+            span.n_q = 0;
+            for (int g = 0; g < grp_n; ++g) {
+                int l = grp[g];
+                grouped[l]      = true;
+                shared_pages[l] = grp_lcp;
+                for (int t = 0; t < sb.rows[l]; ++t) {
+                    if (sb.start_pos[l] + t + 1 > topk) {
+                        if (span.n_q >= DSA_SHARED8_MAX_Q) { std::memset(&out, 0, sizeof(out)); return; }
+                        span.q_row[span.n_q] = sb.row0[l] + t;
+                        span.q_lim[span.n_q] = sb.start_pos[l] + t;
+                        span.n_q++;
+                    }
+                }
+            }
+            any_shared = true;
+        }
+    }
+    if (!any_shared) { std::memset(&out, 0, sizeof(out)); return; }
+
+    for (int l = 0; l < B; ++l) {
+        if (!eligible[l]) continue;
+        int t_beg = shared_pages[l] * (KV_PAGE_TOKENS >> 5);
+        int t_end = (sb.start_pos[l] + sb.rows[l] + 31) >> 5;
+        if (t_beg >= t_end) continue;
+        if (out.num_spans >= DsaSharedPlan8::MAX_SPANS) { std::memset(&out, 0, sizeof(out)); return; }
+        DsaSharedSpan8& span = out.spans[out.num_spans++];
+        span.page_table = sb.page_table[l];
+        span.idx_cache  = sb.idx_cache[l];
+        span.tile_begin = t_beg;
+        span.tile_end   = t_end;
+        span.tile_prefix_end = 0;
+        span.n_q = 0;
+        for (int t = 0; t < sb.rows[l]; ++t) {
+            if (sb.start_pos[l] + t + 1 > topk) {
+                if (span.n_q >= DSA_SHARED8_MAX_Q) { std::memset(&out, 0, sizeof(out)); return; }
+                span.q_row[span.n_q] = sb.row0[l] + t;
+                span.q_lim[span.n_q] = sb.start_pos[l] + t;
+                span.n_q++;
+            }
+        }
+    }
+
+    // Validate exact per-lane key-range coverage and no overlap before enabling shared mode.
+    for (int l = 0; l < B; ++l) {
+        if (!eligible[l]) continue;
+        int expected_end = (sb.start_pos[l] + sb.rows[l] + 31) >> 5;
+        int ib[DsaSharedPlan8::MAX_SPANS];
+        int ie[DsaSharedPlan8::MAX_SPANS];
+        int n_iv = 0;
+        for (int s = 0; s < out.num_spans; ++s) {
+            const DsaSharedSpan8& sp = out.spans[s];
+            int cnt = 0;
+            for (int q = 0; q < sp.n_q; ++q) {
+                for (int t = 0; t < sb.rows[l]; ++t) {
+                    if (sb.start_pos[l] + t + 1 > topk && sp.q_row[q] == sb.row0[l] + t) {
+                        cnt++;
+                        break;
+                    }
+                }
+            }
+            if (cnt == 0) continue;
+            if (cnt != act_q[l]) { std::memset(&out, 0, sizeof(out)); return; }
+            if (n_iv >= DsaSharedPlan8::MAX_SPANS) { std::memset(&out, 0, sizeof(out)); return; }
+            ib[n_iv] = sp.tile_begin;
+            ie[n_iv] = sp.tile_end;
+            n_iv++;
+        }
+        if (n_iv == 0) { std::memset(&out, 0, sizeof(out)); return; }
+        for (int a = 1; a < n_iv; ++a) {
+            int b0 = ib[a], e0 = ie[a], k = a - 1;
+            while (k >= 0 && ib[k] > b0) { ib[k + 1] = ib[k]; ie[k + 1] = ie[k]; --k; }
+            ib[k + 1] = b0; ie[k + 1] = e0;
+        }
+        int cur = 0;
+        for (int a = 0; a < n_iv; ++a) {
+            if (ib[a] != cur || ie[a] <= ib[a] || ie[a] > expected_end) { std::memset(&out, 0, sizeof(out)); return; }
+            cur = ie[a];
+        }
+        if (cur != expected_end) { std::memset(&out, 0, sizeof(out)); return; }
+    }
+
+    int cum = 0;
+    for (int s = 0; s < out.num_spans; ++s) {
+        int len = out.spans[s].tile_end - out.spans[s].tile_begin;
+        if (len <= 0) { std::memset(&out, 0, sizeof(out)); return; }
+        cum += len;
+        out.spans[s].tile_prefix_end = cum;
+    }
+    out.total_tiles = cum;
+    out.use_shared = (cum > 0) ? 1 : 0;
+}
+
+static void upload_dsa_shared_plan8_slot(
+    int slot, const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk,
+    const std::vector<std::vector<uint32_t>>& slot_pages, bool paged_kv_enabled,
+    cudaStream_t stream)
+{
+    if (!g_dsa_shared_plan8 || !g_h_pin_dsa_shared_plan8 ||
+        slot < 0 || slot >= DSA_PLAN8_SLOTS) return;
+    if (g_plan8_ev_recorded[slot]) {
+        NC_CUDA_CHECK(cudaEventSynchronize(g_plan8_done_ev[slot]));
+        g_plan8_ev_recorded[slot] = false;
+    }
+    build_dsa_shared_plan8_host(sb, lane_slot_ids, topk, slot_pages, paged_kv_enabled,
+                                g_h_pin_dsa_shared_plan8[slot]);
+    NC_CUDA_CHECK(cudaMemcpyAsync(g_dsa_shared_plan8 + slot, g_h_pin_dsa_shared_plan8 + slot,
+                                  sizeof(DsaSharedPlan8), cudaMemcpyHostToDevice, stream));
+    NC_CUDA_CHECK(cudaEventRecord(g_plan8_done_ev[slot], stream));
+    g_plan8_ev_recorded[slot] = true;
+}
+
 void NemoChonkEngine::build_dsa_shared_plan(
     const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk, DsaSharedPlan& out) const
 {
@@ -5999,7 +6259,15 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
     const DsaSharedPlan* d_dsa_plan)
 {
     const auto& cfg = weights_.cfg;
+    const int tp = weights_.rt.tp_world;
+    const int attn_h_loc = cfg.local_attn_heads(tp);
+    const int q_local = cfg.local_attn_q_dim(tp);
+    const int qkv_local = cfg.local_smqa_qkv_dim(tp);
+    const int dsa_kw = cfg.dsa_kw_dim();
     const int n_blocks = static_cast<int>(weights_.blocks.size());
+    const int gdp_conv_loc = cfg.local_gdp_conv_dim(tp);
+    const int gdp_qkvg_loc = cfg.local_gdp_qkv_gate_dim(tp);
+    const int gdp_h_loc    = cfg.local_gdp_heads(tp);
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.wide_streams,
                            total_rows, cfg.dim, cfg.num_residual_streams, main_stream_);
@@ -6028,16 +6296,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_gdp_causal_conv1d_silu_lanes_dev(
-                scratch_.gdp_qkv_gate, 18432, blk.gdp.conv_weight,
+                scratch_.gdp_qkv_gate, gdp_qkvg_loc, blk.gdp.conv_weight,
                 scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_qkv_conv, SequenceState::CONV_DIM, main_stream_);
+                scratch_.gdp_qkv_conv, gdp_conv_loc, main_stream_);
             launch_gdp_householder3_recurrent_lanes_dev(
                 scratch_.gdp_qkv_conv, scratch_.gdp_dec_beta, blk.gdp.A_log, blk.gdp.dt_bias,
                 scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_attn_out, main_stream_);
+                scratch_.gdp_attn_out, main_stream_, gdp_h_loc);
             launch_gdp_gated_rmsnorm(
-                scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
-                blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, 24, 64, cfg.norm_eps, main_stream_);
+                scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + gdp_conv_loc, gdp_qkvg_loc,
+                blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, gdp_h_loc, cfg.gdp_v_head_dim,
+                cfg.norm_eps, main_stream_);
             launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         } else {
@@ -6051,30 +6320,30 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
             launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                             scratch_.idx_k_norm, total_rows, 128, cfg.dsa_norm_eps, main_stream_, 132);
+                             scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
             launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
-                    scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + 128, 132,
+                    scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
                     scratch_.idx_q_fp8, scratch_.idx_weights,
-                    d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
+                    d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_, cfg.dsa_n_heads);
                 launch_dsa_indexer_score_topk_lanes_dev(
                     scratch_.idx_q_fp8, scratch_.idx_weights,
                     d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
                     scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
-                    d_dsa_plan);
+                    d_dsa_plan, cfg.dsa_n_heads);
             } else {
                 launch_dsa_indexer_cache_k_only_lanes_dev(
                     scratch_.idx_k_norm, d_smqa_batch,
                     num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
             }
             launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
-                scratch_.smqa_qkv, 4608, 4096,
+                scratch_.smqa_qkv, qkv_local, q_local,
                 d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
             launch_sparse_mqa_fp8_attn_lanes_dev(
                 scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
-                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows);
+                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows, attn_h_loc);
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -6140,6 +6409,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 {
     const auto& cfg = weights_.cfg;
     const int tp           = weights_.rt.tp_world;
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp == 2) &&
+                              (cfg.dsa_n_heads == 8);
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
     const int gdp_h_loc    = cfg.local_gdp_heads(tp);
     const int conv_dim_loc = cfg.local_gdp_conv_dim(tp);
@@ -6307,11 +6578,19 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
                     scratch_.idx_q_fp8, scratch_.idx_weights,
                     d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_, cfg.dsa_n_heads);
-                launch_dsa_indexer_score_topk_lanes_dev(
-                    scratch_.idx_q_fp8, scratch_.idx_weights,
-                    d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
-                    scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
-                    nullptr, cfg.dsa_n_heads);
+                if (is_fitq2_tp2) {
+                    launch_dsa_indexer_score_topk_lanes_dev_tp2(
+                        scratch_.idx_q_fp8, scratch_.idx_weights,
+                        d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
+                        scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
+                        g_emit_shared_plan8, cfg.dsa_n_heads);
+                } else {
+                    launch_dsa_indexer_score_topk_lanes_dev(
+                        scratch_.idx_q_fp8, scratch_.idx_weights,
+                        d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
+                        scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
+                        nullptr, cfg.dsa_n_heads);
+                }
             } else {
                 launch_dsa_indexer_cache_k_only_lanes_dev(
                     scratch_.idx_k_norm, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
@@ -6319,10 +6598,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
                 scratch_.smqa_qkv, qkv_local, q_local,
                 d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
-            launch_sparse_mqa_fp8_attn_lanes_dev(
-                scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
-                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
-                long_ctx, total_rows, attn_h_loc);
+            if (is_fitq2_tp2) {
+                launch_sparse_mqa_fp8_attn_lanes_dev_tp2(
+                    scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
+                    scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
+                    long_ctx, total_rows, attn_h_loc);
+            } else {
+                launch_sparse_mqa_fp8_attn_lanes_dev(
+                    scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
+                    scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
+                    long_ctx, total_rows, attn_h_loc);
+            }
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -6565,6 +6851,8 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
     const int tp         = weights_.rt.tp_world;
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp == 2) &&
+                              (cfg.dsa_n_heads == 8);
     const int attn_h_loc = cfg.local_attn_heads(tp);
     const int q_local    = cfg.local_attn_q_dim(tp);
     const int qkv_local  = cfg.local_smqa_qkv_dim(tp);
@@ -6650,11 +6938,19 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
             scratch_.idx_q_fp8, scratch_.idx_weights,
             d_smqa_batch, B_d, 1, cache_idx, main_stream_, cfg.dsa_n_heads);
-        launch_dsa_indexer_score_topk_lanes_dev(
-            scratch_.idx_q_fp8, scratch_.idx_weights,
-            d_smqa_batch, B_d, 1, cache_idx, true,
-            scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
-            nullptr, cfg.dsa_n_heads);
+        if (is_fitq2_tp2) {
+            launch_dsa_indexer_score_topk_lanes_dev_tp2(
+                scratch_.idx_q_fp8, scratch_.idx_weights,
+                d_smqa_batch, B_d, 1, cache_idx, true,
+                scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
+                g_emit_shared_plan8, cfg.dsa_n_heads);
+        } else {
+            launch_dsa_indexer_score_topk_lanes_dev(
+                scratch_.idx_q_fp8, scratch_.idx_weights,
+                d_smqa_batch, B_d, 1, cache_idx, true,
+                scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
+                nullptr, cfg.dsa_n_heads);
+        }
     } else {
         launch_dsa_indexer_cache_k_only_lanes_dev(
             scratch_.idx_k_norm, d_smqa_batch, B_d, 1, cache_idx, main_stream_);
@@ -6662,10 +6958,17 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
         scratch_.smqa_qkv, qkv_local, q_local,
         d_smqa_batch, B_d, 1, cache_idx, main_stream_);
-    launch_sparse_mqa_fp8_attn_lanes_dev(
-        scratch_.smqa_qkv, d_smqa_batch, B_d, 1, cache_idx,
-        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
-        long_ctx, B_d, attn_h_loc);
+    if (is_fitq2_tp2) {
+        launch_sparse_mqa_fp8_attn_lanes_dev_tp2(
+            scratch_.smqa_qkv, d_smqa_batch, B_d, 1, cache_idx,
+            scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
+            long_ctx, B_d, attn_h_loc);
+    } else {
+        launch_sparse_mqa_fp8_attn_lanes_dev(
+            scratch_.smqa_qkv, d_smqa_batch, B_d, 1, cache_idx,
+            scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
+            long_ctx, B_d, attn_h_loc);
+    }
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 
@@ -6865,6 +7168,17 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + draft_depth, &msb,
                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
 
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (cfg.dsa_n_heads == 8);
+    const bool use_plan8 = long_ctx && is_fitq2_tp2 && (B_d >= 2);
+    int plan_sids[SmqaLaneBatch::MAX_LANES];
+    for (int i = 0; i < B_d; ++i) plan_sids[i] = lanes[i].slot_id;
+    if (use_plan8) {
+        upload_dsa_shared_plan8_slot(draft_depth, msb, plan_sids, cfg.dsa_topk,
+                                     kv_pool_.slot_pages, paged_kv_enabled_, main_stream_);
+    }
+    g_emit_shared_plan8 = use_plan8 ? (g_dsa_shared_plan8 + draft_depth) : nullptr;
+
     // 2. Sync d_tokens & d_prev_hidden (ZERO RDMA broadcasts on D1/D2 when skip_bcast_* is true!)
     if (skip_bcast_tok) {
         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
@@ -7057,6 +7371,20 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                                   static_cast<size_t>(K_chain) * sizeof(SmqaLaneBatch),
                                   cudaMemcpyHostToDevice, main_stream_));
 
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (cfg.dsa_n_heads == 8);
+    const bool use_plan8 = long_ctx && is_fitq2_tp2 && (B_d >= 2);
+    int chain_sids[SmqaLaneBatch::MAX_LANES];
+    for (int i = 0; i < B_d; ++i) chain_sids[i] = lanes[i].slot_id;
+    if (use_plan8) {
+        for (int d = 0; d < K_chain; ++d) {
+            int d_abs = start_depth + d;
+            upload_dsa_shared_plan8_slot(d_abs, scratch_.h_pin_smqa_lane_batch[d_abs],
+                                         chain_sids, weights_.cfg.dsa_topk,
+                                         kv_pool_.slot_pages, paged_kv_enabled_, main_stream_);
+        }
+    }
+
     // 2. Upload initial d=0 tokens ONLY when start_depth == 0 (continuations gather from d_verify_window!)
     if (start_depth == 0) {
         for (int i = 0; i < B_d; ++i) scratch_.h_pin_toks[i] = h_init_toks[i];
@@ -7105,6 +7433,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, B_d, main_stream_);
             }
+            g_emit_shared_plan8 = use_plan8 ? (g_dsa_shared_plan8 + d_abs) : nullptr;
             emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + d_abs, use_pca);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
             if (use_pca) {
@@ -7194,11 +7523,14 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
         const char* e = std::getenv("NC_TP4_TRUNK_VERIFY_GRAPH");
         return e ? (std::atoi(e) != 0) : true;
     }();
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (weights_.cfg.dsa_n_heads == 8);
+    const int tp2_row_cap = is_fitq2_tp2 ? 64 : 32;
     if (!env_tv_graph || !tp_.active() || !tp4_trunk_graph_enabled_ ||
         !weights_.rt.enable_sharded_lm_head || !tp_.rdma_active() ||
         scratch_.logits_local_f32 == nullptr ||
         B <= 0 || B > SmqaLaneBatch::MAX_LANES ||
-        total_rows <= 0 || total_rows > 32 || total_rows > scratch_.max_logits_rows) {
+        total_rows <= 0 || total_rows > tp2_row_cap || total_rows > scratch_.max_logits_rows) {
         return false;
     }
     if (!all_greedy && (!enable_dist_stoch_verify_ || scratch_.dist_summaries == nullptr)) {
@@ -7341,11 +7673,19 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
                                   &scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT],
                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
+    const bool use_plan8 = long_ctx && is_fitq2_tp2 && (B >= 2);
+    if (use_plan8) {
+        int lane_sids[SmqaLaneBatch::MAX_LANES];
+        for (int l = 0; l < B; ++l) lane_sids[l] = lanes[l].slot_id;
+        upload_dsa_shared_plan8_slot(Scratchpad::SMQA_TRUNK_SLOT, sb, lane_sids, cfg.dsa_topk,
+                                     kv_pool_.slot_pages, paged_kv_enabled_, main_stream_);
+    }
 
     auto emit_tv = [&]() {
         if (skip_bcast_tok) {
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
         }
+        g_emit_shared_plan8 = use_plan8 ? (g_dsa_shared_plan8 + Scratchpad::SMQA_TRUNK_SLOT) : nullptr;
         emit_trunk_dev_kernels_flash_tp(B, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, total_rows, main_stream_);
         if (all_greedy) {
@@ -7907,6 +8247,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + map_slot * stride_map,
                     scratch_.d_tokens, 1, main_stream_);
             }
+            g_emit_shared_plan8 = nullptr;
             emit_mtp_dev_kernels_flash_tp(1, long_ctx, scratch_.d_smqa_lane_batch + smqa_slot, /*use_pca=*/true);
             if (dump_mtp_h && d_abs == 0 && s_dump_host != nullptr) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
@@ -7937,6 +8278,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             cudaGraph_t cap = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
+            g_emit_shared_plan8 = nullptr;
             emit_trunk_dev_kernels_flash_tp(1, R, R, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
             launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
             launch_rdma_dist_global_max_f32(
@@ -8632,8 +8974,10 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     bool long_ctx, bool use_draft, int max_local_k,
     const FusedMultiSpecCfg& multi_cfg)
 {
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (weights_.cfg.dsa_n_heads == 8);
     const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-    const int max_b_allowed = is_fitq2_tp4 ? 8 : 4;
+    const int max_b_allowed = (is_fitq2_tp2 || is_fitq2_tp4) ? 8 : 4;
     if (B < 2 || B > max_b_allowed || !tp_.active() || !tp_.rdma_active() ||
         !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
@@ -8661,7 +9005,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * st0.max_seq_len;
     const int mtp_score_stride   = static_cast<int>((score_cap / B) & ~int64_t(15));
     const int trunk_score_stride = static_cast<int>((score_cap / (4 * B)) & ~int64_t(15));
-    const int max_row_chk = allow_multi_k4 ? 5 : 4;
+    const int runtime_max_rows = allow_multi_k4 ? 5 : 4;
+    const int max_row_chk = runtime_max_rows;
     const int max_k_chk   = allow_multi_k4 ? 4 : 3;
     if (long_ctx) {
         for (int b = 0; b < B; ++b) {
@@ -8784,7 +9129,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
-    tsb.max_rows   = 4;
+    tsb.max_rows   = runtime_max_rows;
     tsb.total_rows = 2 * B;
     tsb.score_stride = trunk_score_stride;
     tsb.kv_layer_stride_rows = st0.kv_layer_stride_rows;
@@ -8837,7 +9182,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         cudaGraph_t cap = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, R, main_stream_);
-        emit_trunk_dev_kernels_flash_tp(B, /*max_rows=*/4, R, long_ctx,
+        g_emit_shared_plan8 = nullptr;
+        emit_trunk_dev_kernels_flash_tp(B, runtime_max_rows, R, long_ctx,
                                         scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
@@ -8896,6 +9242,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, m_act, main_stream_);
             }
+            g_emit_shared_plan8 = nullptr;
             emit_mtp_dev_kernels_flash_tp(m_act, long_ctx, scratch_.d_smqa_lane_batch + d_abs, /*use_pca=*/true);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
             launch_pca_draft_dist_local(
@@ -9194,6 +9541,12 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
 {
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
+    const int tp = weights_.rt.tp_world;
+    const int attn_h_loc = cfg.local_attn_heads(tp);
+    const int q_local = cfg.local_attn_q_dim(tp);
+    const int qkv_local = cfg.local_smqa_qkv_dim(tp);
+    const int dsa_kw = cfg.dsa_kw_dim();
+    const int cache_idx = cfg.n_smqa_layers();
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.mtp_embed,
                            B_d, cfg.dim, 1, main_stream_);
@@ -9222,28 +9575,28 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
     launch_linear(lt_handle_, scratch_.normed_a, smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, B_d, 128, cfg.dsa_norm_eps, main_stream_, 132);
+                     scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
     launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
-            scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + 128, 132,
+            scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
             scratch_.idx_q_fp8, scratch_.idx_weights,
-            d_smqa_batch, B_d, 1, 8, main_stream_);
+            d_smqa_batch, B_d, 1, cache_idx, main_stream_, cfg.dsa_n_heads);
         launch_dsa_indexer_score_topk_lanes_dev(
             scratch_.idx_q_fp8, scratch_.idx_weights,
-            d_smqa_batch, B_d, 1, 8, true,
+            d_smqa_batch, B_d, 1, cache_idx, true,
             scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
-            d_dsa_plan);
+            d_dsa_plan, cfg.dsa_n_heads);
     } else {
         launch_dsa_indexer_cache_k_only_lanes_dev(
-            scratch_.idx_k_norm, d_smqa_batch, B_d, 1, 8, main_stream_);
+            scratch_.idx_k_norm, d_smqa_batch, B_d, 1, cache_idx, main_stream_);
     }
     launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
-        scratch_.smqa_qkv, 4608, 4096, d_smqa_batch, B_d, 1, 8, main_stream_);
+        scratch_.smqa_qkv, qkv_local, q_local, d_smqa_batch, B_d, 1, cache_idx, main_stream_);
     launch_sparse_mqa_fp8_attn_lanes_dev(
-        scratch_.smqa_qkv, d_smqa_batch, B_d, 1, 8,
-        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d);
+        scratch_.smqa_qkv, d_smqa_batch, B_d, 1, cache_idx,
+        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d, attn_h_loc);
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 
@@ -9280,12 +9633,15 @@ void NemoChonkEngine::forward_trunk_lanes(
         if (mv > max_valid_all) max_valid_all = mv;
     }
     const bool long_ctx = (max_valid_all > cfg.dsa_topk);
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (cfg.dsa_n_heads == 8);
+    const int tp2_row_cap = is_fitq2_tp2 ? 64 : 32;
     const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[lanes[0].slot_id].max_seq_len;
     const int graph_score_stride = static_cast<int>((score_cap / std::max(1, total_rows)) & ~int64_t(15));
     const bool can_use_graph = allow_graph && trunk_graph_enabled_ &&
         (d_token_ids == scratch_.d_tokens) &&
         (out_final_hidden == scratch_.final_hidden) &&
-        (total_rows >= 1 && total_rows <= 32) &&
+        (total_rows >= 1 && total_rows <= tp2_row_cap) &&
         (num_lanes >= 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) &&
         (!long_ctx || max_valid_all <= graph_score_stride);
 
@@ -9399,7 +9755,7 @@ void NemoChonkEngine::forward_trunk_lanes(
         (!long_ctx || max_valid_all <= graph_score_stride) &&
         (d_token_ids == scratch_.d_tokens) &&
         (out_final_hidden == scratch_.final_hidden) &&
-        (total_rows >= 1 && total_rows <= 32) &&
+        (total_rows >= 1 && total_rows <= tp2_row_cap) &&
         (num_lanes >= 1 && num_lanes <= SmqaLaneBatch::MAX_LANES);
 
     if (can_use_tp4_graph) {
@@ -9440,9 +9796,17 @@ void NemoChonkEngine::forward_trunk_lanes(
         NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
                                       &scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT],
                                       sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
+        const bool use_plan8 = long_ctx && is_fitq2_tp2 && (num_lanes >= 2);
+        if (use_plan8) {
+            int lane_sids[SmqaLaneBatch::MAX_LANES];
+            for (int l = 0; l < num_lanes; ++l) lane_sids[l] = lanes[l].slot_id;
+            upload_dsa_shared_plan8_slot(Scratchpad::SMQA_TRUNK_SLOT, sb, lane_sids, cfg.dsa_topk,
+                                         kv_pool_.slot_pages, paged_kv_enabled_, main_stream_);
+        }
 
         if (!tp4_graph_dedup_warmed_ && total_rows >= 2) {
             // Warm up lazy MoE small-batch dedup scratch OUTSIDE capture on all 4 ranks in lockstep!
+            g_emit_shared_plan8 = use_plan8 ? (g_dsa_shared_plan8 + Scratchpad::SMQA_TRUNK_SLOT) : nullptr;
             emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
             tp4_graph_dedup_warmed_ = true;
         } else {
@@ -9454,6 +9818,7 @@ void NemoChonkEngine::forward_trunk_lanes(
             if (it == trunk_graphs_.end()) {
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
+                g_emit_shared_plan8 = use_plan8 ? (g_dsa_shared_plan8 + Scratchpad::SMQA_TRUNK_SLOT) : nullptr;
                 emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
                 NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
                 cudaGraphExec_t exec = nullptr;
@@ -10076,7 +10441,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
             launch_linear(lt_handle_, scratch_.normed_a, mtp.smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, valid_len, false, main_stream_);
             launch_layernorm(scratch_.idx_kw_raw, mtp.smqa.idx_k_norm_w, mtp.smqa.idx_k_norm_b,
-                             scratch_.idx_k_norm, valid_len, 128, cfg.dsa_norm_eps, main_stream_, dsa_kw_d);
+                             scratch_.idx_k_norm, valid_len, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw_d);
 
             // 2. KV cache input via 512-row slice [smqa_q_d..smqa_q_d+512) of smqa.wqkv
             launch_linear(lt_handle_, scratch_.normed_a, wkv_slice, scratch_.smqa_qkv,
@@ -10103,6 +10468,10 @@ void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
 {
     const auto& cfg = weights_.cfg;
     const auto& mtp = weights_.mtp;
+    const int tp = weights_.rt.tp_world;
+    const int q_local = cfg.local_attn_q_dim(tp);
+    const int dsa_kw = cfg.dsa_kw_dim();
+    const int cache_idx = cfg.n_smqa_layers();
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.mtp_embed,
                            total_rows, cfg.dim, 1, main_stream_);
@@ -10115,16 +10484,16 @@ void NemoChonkEngine::emit_mtp_cache_only_dev_kernels(
     launch_linear(lt_handle_, scratch_.normed_a, mtp.smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, mtp.smqa.idx_k_norm_w, mtp.smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, total_rows, 128, cfg.dsa_norm_eps, main_stream_, 132);
+                     scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
 
-    LinearWeight wkv_slice = slice_linear_rows(mtp.smqa.wqkv, 4096, 512);
+    LinearWeight wkv_slice = slice_linear_rows(mtp.smqa.wqkv, q_local, 512);
     launch_linear(lt_handle_, scratch_.normed_a, wkv_slice, scratch_.smqa_qkv,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
 
     launch_dsa_indexer_cache_k_only_lanes_dev(
-        scratch_.idx_k_norm, d_smqa_batch, num_lanes, max_rows, 8, main_stream_);
+        scratch_.idx_k_norm, d_smqa_batch, num_lanes, max_rows, cache_idx, main_stream_);
     launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
-        scratch_.smqa_qkv, 512, 0, d_smqa_batch, num_lanes, max_rows, 8, main_stream_);
+        scratch_.smqa_qkv, 512, 0, d_smqa_batch, num_lanes, max_rows, cache_idx, main_stream_);
 }
 
 void NemoChonkEngine::forward_mtp_cache_only_lanes(
@@ -10142,11 +10511,14 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         if (lanes[l].rows > max_rows) max_rows = lanes[l].rows;
     }
 
+    const bool is_fitq2_tp2 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                              (tp_.world() == 2) && (weights_.cfg.dsa_n_heads == 8);
+    const int tp2_row_cap = is_fitq2_tp2 ? 64 : 32;
     const bool can_graph = allow_graph && mtp_cache_only_graph_enabled_ &&
         (d_token_ids == scratch_.d_tokens) &&
         (d_prev_hidden == scratch_.mtp_prev_h) &&
         (num_lanes >= 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) &&
-        (total_rows >= 1 && total_rows <= 32);
+        (total_rows >= 1 && total_rows <= tp2_row_cap);
 
     if (can_graph) {
         SmqaLaneBatch& sb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_CATCHUP_SLOT];
@@ -10248,7 +10620,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     launch_linear(lt_handle_, scratch_.normed_a, mtp.smqa.idx_wk_wproj, scratch_.idx_kw_raw,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, mtp.smqa.idx_k_norm_w, mtp.smqa.idx_k_norm_b,
-                     scratch_.idx_k_norm, total_rows, 128, cfg.dsa_norm_eps, main_stream_, dsa_kw_d);
+                     scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw_d);
 
     LinearWeight wkv_slice = slice_linear_rows(mtp.smqa.wqkv, smqa_q_d, 512);
     launch_linear(lt_handle_, scratch_.normed_a, wkv_slice, scratch_.smqa_qkv,
@@ -14642,8 +15014,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool ext_long_ctx = (verify_max_valid > weights_.cfg.dsa_topk);
         const int64_t ext_score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[verify_lanes[0].slot_id].max_seq_len;
         const int ext_score_stride = static_cast<int>((ext_score_cap / std::max(1, total_rows)) & ~int64_t(15));
+        const int ext_row_cap = (is_fitq2_tp2_dec && weights_.cfg.dsa_n_heads == 8) ? 64 : 32;
         can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry && !any_tool_header_step &&
-            (total_rows >= 1 && total_rows <= 32) &&
+            (total_rows >= 1 && total_rows <= ext_row_cap) &&
             (B >= 1 && B <= SmqaLaneBatch::MAX_LANES) &&
             (!ext_long_ctx || verify_max_valid <= ext_score_stride) &&
             (total_rows == 1 || moe_small_dedup_warmed_);

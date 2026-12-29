@@ -20,9 +20,47 @@
 #include <unistd.h>
 #include <vector>
 
+namespace nc {
+
+constexpr int DSA_SHARED8_MAX_Q = 16;
+struct DsaSharedSpan8 {
+    const uint32_t* page_table;
+    const uint8_t*  idx_cache;
+    int32_t tile_begin, tile_end, tile_prefix_end, n_q;
+    int32_t q_row[DSA_SHARED8_MAX_Q];
+    int32_t q_lim[DSA_SHARED8_MAX_Q];
+};
+struct DsaSharedPlan8 {
+    static constexpr int MAX_SPANS = 64;
+    int32_t use_shared, num_spans, total_tiles, _pad;
+    DsaSharedSpan8 spans[MAX_SPANS];
+};
+
+void build_dsa_shared_plan8_host(
+    const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk,
+    const std::vector<std::vector<uint32_t>>& slot_pages, bool paged_kv_enabled,
+    DsaSharedPlan8& out);
+
+void launch_dsa_indexer_score_topk_lanes_dev_tp2(
+    const uint8_t* q_fp8,
+    const float* weights,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    bool long_ctx,
+    float* score_scratch,
+    int32_t* topk_indices,
+    int topk,
+    cudaStream_t stream,
+    int total_rows,
+    const DsaSharedPlan8* d_shared_plan8,
+    int dsa_n_heads);
+
+} // namespace nc
+
 using namespace nc;
 
 namespace {
+
 
 int g_failed = 0;
 
@@ -6868,6 +6906,692 @@ void test_flash_p6_dsa_8h_dev(cudaStream_t stream) {
     cudaFree(d_tk_ref); cudaFree(d_tk_dev); cudaFree(d_pt); cudaFree(d_sb);
 }
 
+
+// ============================================================================
+// Suite 36b: 8-head wide8/shared8, plan8 builder, row caps
+// ============================================================================
+void test_dsa_wide8_plan8_and_rowcaps(cudaStream_t stream) {
+    std::printf("\n[Suite 36b] 8H Wide8/Shared8 DSA, Plan8 Safety/Graph Replay, Row Caps\n");
+    constexpr int TOPK      = 2048;
+    constexpr int MAX_ROWS  = 64;
+    constexpr int MAX_LANES = 32;
+    constexpr int SCORE_STR = 4096;
+    constexpr int PAGE_CAP  = 64;
+    constexpr int TABLE_STR = 32;
+    constexpr int LAYER_IDX = 0;
+
+    std::mt19937 rng(880011);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto fp8_to_float = [](uint8_t b) -> float {
+        int sign = (b >> 7) & 1;
+        int exp  = (b >> 3) & 15;
+        int man  = b & 7;
+        float v = (exp == 0)
+            ? (static_cast<float>(man) / 8.0f) * std::ldexp(1.0f, -6)
+            : (1.0f + static_cast<float>(man) / 8.0f) * std::ldexp(1.0f, exp - 7);
+        return sign ? -v : v;
+    };
+
+    const size_t idx_bytes = static_cast<size_t>(PAGE_CAP) * INDEXER_PAGE_BYTES;
+    std::vector<uint8_t> h_idx(idx_bytes);
+    for (int p = 0; p < PAGE_CAP; ++p) {
+        uint8_t* pg = h_idx.data() + static_cast<size_t>(p) * INDEXER_PAGE_BYTES;
+        for (size_t i = 0; i < INDEXER_PAGE_K_BYTES; ++i) {
+            pg[i] = __nv_fp8_e4m3(fminf(fmaxf(nd(rng), -8.0f), 8.0f)).__x;
+        }
+        float* sc = reinterpret_cast<float*>(pg + INDEXER_PAGE_K_BYTES);
+        for (int t = 0; t < KV_PAGE_TOKENS; ++t) sc[t] = 0.05f + 0.01f * ((p * 13 + t) & 31);
+    }
+    std::vector<uint32_t> perm(PAGE_CAP);
+    for (int i = 0; i < PAGE_CAP; ++i) perm[i] = static_cast<uint32_t>((i * 37 + 11) % PAGE_CAP);
+
+    std::vector<uint8_t> h_q(MAX_ROWS * 8 * 128);
+    std::vector<float> h_w(MAX_ROWS * 8);
+    for (auto& b : h_q) b = __nv_fp8_e4m3(fminf(fmaxf(nd(rng), -8.0f), 8.0f)).__x;
+    for (auto& w : h_w) w = 0.1f + 0.25f * fabsf(nd(rng));
+
+    uint8_t* d_idx_pool = nullptr;
+    uint32_t* d_ptables = nullptr;
+    uint8_t* d_q = nullptr;
+    float* d_w = nullptr;
+    float *d_sc_ref = nullptr, *d_sc_wide = nullptr, *d_sc_sh = nullptr;
+    int32_t *d_tk_ref = nullptr, *d_tk_wide = nullptr, *d_tk_sh = nullptr;
+    SmqaLaneBatch* d_sb = nullptr;
+    DsaSharedPlan8* d_pl = nullptr;
+
+    NC_CUDA_CHECK(cudaMalloc(&d_idx_pool, idx_bytes));
+    NC_CUDA_CHECK(cudaMalloc(&d_ptables, MAX_LANES * TABLE_STR * sizeof(uint32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_q, h_q.size()));
+    NC_CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_ref, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_wide, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sc_sh, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_ref, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_wide, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_tk_sh, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_sb, sizeof(SmqaLaneBatch)));
+    NC_CUDA_CHECK(cudaMalloc(&d_pl, sizeof(DsaSharedPlan8)));
+
+    NC_CUDA_CHECK(cudaMemcpy(d_idx_pool, h_idx.data(), h_idx.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    auto upload_pt = [&](const SmqaLaneBatch& sb, const std::vector<std::vector<uint32_t>>& pages) {
+        std::vector<uint32_t> h_pt(MAX_LANES * TABLE_STR, 0u);
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            for (size_t p = 0; p < pages[l].size() && p < TABLE_STR; ++p) {
+                h_pt[l * TABLE_STR + p] = pages[l][p];
+            }
+        }
+        NC_CUDA_CHECK(cudaMemcpy(d_ptables, h_pt.data(), h_pt.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    };
+
+    auto fill_long_pages = [&](const std::vector<int>& rows, const std::vector<int>& spos,
+                               std::vector<std::vector<uint32_t>>& pages) {
+        pages.assign(rows.size(), {});
+        for (size_t l = 0; l < rows.size(); ++l) {
+            int need = (spos[l] + rows[l] + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+            for (int p = 0; p < need; ++p) {
+                pages[l].push_back(perm[(static_cast<int>(l) * 13 + p * 3 + 5) % PAGE_CAP]);
+            }
+        }
+    };
+
+    auto make_batch = [&](const std::vector<int>& rows, const std::vector<int>& spos,
+                          const std::vector<std::vector<uint32_t>>& pages, SmqaLaneBatch& sb) {
+        sb = SmqaLaneBatch{};
+        sb.num_lanes = static_cast<int>(rows.size());
+        sb.max_rows = 0;
+        sb.total_rows = 0;
+        sb.score_stride = SCORE_STR;
+        sb.kv_layer_stride_rows = PAGE_CAP * KV_PAGE_TOKENS;
+        int r0 = 0;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            sb.row0[l] = r0;
+            sb.rows[l] = rows[l];
+            sb.start_pos[l] = spos[l];
+            sb.idx_cache[l] = d_idx_pool;
+            sb.page_table[l] = d_ptables + l * TABLE_STR;
+            r0 += rows[l];
+            if (rows[l] > sb.max_rows) sb.max_rows = rows[l];
+        }
+        sb.total_rows = r0;
+        (void)pages;
+    };
+
+    auto validate_topk = [&](const SmqaLaneBatch& sb,
+                             const std::vector<float>& sc_ref,
+                             const std::vector<float>& sc_test,
+                             const std::vector<int32_t>& tk_ref,
+                             const std::vector<int32_t>& tk_test,
+                             double tol) -> int {
+        int violations = 0;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            for (int t = 0; t < sb.rows[l]; ++t) {
+                int r = sb.row0[l] + t;
+                int vlen = sb.start_pos[l] + t + 1;
+                if (vlen <= TOPK) {
+                    std::vector<int32_t> a(TOPK), b(TOPK);
+                    for (int i = 0; i < TOPK; ++i) {
+                        a[i] = tk_ref[r * TOPK + i];
+                        b[i] = tk_test[r * TOPK + i];
+                    }
+                    std::sort(a.begin(), a.end());
+                    std::sort(b.begin(), b.end());
+                    if (a != b) violations++;
+                    continue;
+                }
+                std::vector<float> sorted(sc_ref.begin() + static_cast<size_t>(r) * SCORE_STR,
+                                          sc_ref.begin() + static_cast<size_t>(r) * SCORE_STR + vlen);
+                std::nth_element(sorted.begin(), sorted.begin() + (TOPK - 1), sorted.end(), std::greater<float>());
+                float kth = sorted[TOPK - 1];
+                std::vector<uint8_t> seen(vlen, 0);
+                std::vector<float> got_vals, ref_vals;
+                got_vals.reserve(TOPK); ref_vals.reserve(TOPK);
+                for (int i = 0; i < TOPK; ++i) {
+                    int idx = tk_test[r * TOPK + i];
+                    if (idx < 0 || idx >= vlen || seen[idx]) { violations++; continue; }
+                    seen[idx] = 1;
+                    if (static_cast<double>(sc_ref[r * SCORE_STR + idx]) < static_cast<double>(kth) - tol) violations++;
+                    got_vals.push_back(sc_test[r * SCORE_STR + idx]);
+                    int ridx = tk_ref[r * TOPK + i];
+                    if (ridx >= 0 && ridx < vlen) {
+                        ref_vals.push_back(sc_ref[r * SCORE_STR + ridx]);
+                    } else {
+                        violations++;
+                    }
+                }
+                std::sort(got_vals.begin(), got_vals.end(), std::greater<float>());
+                std::sort(ref_vals.begin(), ref_vals.end(), std::greater<float>());
+                size_t n = std::min(got_vals.size(), ref_vals.size());
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::fabs(static_cast<double>(got_vals[i]) - static_cast<double>(ref_vals[i])) > tol) {
+                        violations++;
+                    }
+                }
+            }
+        }
+        return violations;
+    };
+
+    auto run_pair = [&](const SmqaLaneBatch& sb, const std::vector<std::vector<uint32_t>>& pages,
+                        double score_tol, double topk_tol,
+                        std::vector<float>* keep_ref = nullptr,
+                        std::vector<float>* keep_test = nullptr) -> std::pair<double, int> {
+        upload_pt(sb, pages);
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemset(d_sc_ref, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemset(d_sc_wide, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemset(d_tk_ref, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMemset(d_tk_wide, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+        launch_dsa_indexer_score_topk_lanes_dev(
+            d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, LAYER_IDX, true,
+            d_sc_ref, d_tk_ref, TOPK, stream, sb.total_rows, nullptr, 8);
+        launch_dsa_indexer_score_topk_lanes_dev_tp2(
+            d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, LAYER_IDX, true,
+            d_sc_wide, d_tk_wide, TOPK, stream, sb.total_rows, nullptr, 8);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> sc_ref(static_cast<size_t>(MAX_ROWS) * SCORE_STR, 0.0f);
+        std::vector<float> sc_test(static_cast<size_t>(MAX_ROWS) * SCORE_STR, 0.0f);
+        std::vector<int32_t> tk_ref(static_cast<size_t>(MAX_ROWS) * TOPK, 0);
+        std::vector<int32_t> tk_test(static_cast<size_t>(MAX_ROWS) * TOPK, 0);
+        NC_CUDA_CHECK(cudaMemcpy(sc_ref.data(), d_sc_ref, sc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(sc_test.data(), d_sc_wide, sc_test.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_ref.data(), d_tk_ref, tk_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_test.data(), d_tk_wide, tk_test.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        double max_abs = 0.0;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            for (int t = 0; t < sb.rows[l]; ++t) {
+                int r = sb.row0[l] + t;
+                int vlen = sb.start_pos[l] + t + 1;
+                if (vlen <= TOPK) continue;
+                for (int j = 0; j < vlen; ++j) {
+                    double d = std::fabs(static_cast<double>(sc_ref[r * SCORE_STR + j]) -
+                                         static_cast<double>(sc_test[r * SCORE_STR + j]));
+                    if (d > max_abs) max_abs = d;
+                }
+            }
+        }
+        int bad = validate_topk(sb, sc_ref, sc_test, tk_ref, tk_test, topk_tol);
+        if (keep_ref) *keep_ref = std::move(sc_ref);
+        if (keep_test) *keep_test = std::move(sc_test);
+        return {max_abs, bad};
+    };
+
+    // --- Calibrate wide8 MMA-vs-scalar score spread (R=1) before setting tolerance ---
+    double cal_tol = 1e-4;
+    double topk_tol = 4e-4;
+    {
+        std::vector<int> rows{1}, spos{2050};
+        std::vector<std::vector<uint32_t>> pages(1);
+        pages[0].resize(9);
+        for (int p = 0; p < 9; ++p) pages[0][p] = perm[p];
+        SmqaLaneBatch sb{};
+        make_batch(rows, spos, pages, sb);
+        std::vector<float> sc_ref, sc_test;
+        auto [max_abs, bad] = run_pair(sb, pages, 0.1, 0.1, &sc_ref, &sc_test);
+        cal_tol = std::max(1e-4, 64.0 * max_abs + 1e-5);
+        topk_tol = cal_tol * 4.0 + 1e-6;
+        int bad_cal = validate_topk(sb, sc_ref, sc_test,
+            [&]() {
+                std::vector<int32_t> tk(static_cast<size_t>(MAX_ROWS) * TOPK);
+                NC_CUDA_CHECK(cudaMemcpy(tk.data(), d_tk_ref, tk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                return tk;
+            }(),
+            [&]() {
+                std::vector<int32_t> tk(static_cast<size_t>(MAX_ROWS) * TOPK);
+                NC_CUDA_CHECK(cudaMemcpy(tk.data(), d_tk_wide, tk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                return tk;
+            }(), topk_tol);
+        (void)bad;
+        std::printf("  [DSA8 Calib] wide8-vs-scalar max_abs=%.9g -> cal_tol=%.9g topk_tol=%.9g\n",
+                    max_abs, cal_tol, topk_tol);
+        check_pass("DSA8 Wide8 R=1 calibrated spread bound", max_abs <= cal_tol && cal_tol < 0.1, max_abs, "max_abs_diff");
+        check_pass("DSA8 Wide8 R=1 calibrated top-k parity", bad_cal == 0, bad_cal, "bad_rows");
+
+        // Independent FP32/FP64 CPU formula check on sampled keys (page permutation + k_scale).
+        double cpu_max = 0.0;
+        const int probe_j[5] = {0, 255, 256, 2048, 2050};
+        for (int jj : probe_j) {
+            int lp = jj >> 8;
+            int off = jj & 255;
+            uint32_t phys = perm[lp];
+            const uint8_t* pg = h_idx.data() + static_cast<size_t>(phys) * INDEXER_PAGE_BYTES;
+            const uint8_t* krow = pg + static_cast<size_t>(off) * 128;
+            const float* sc = reinterpret_cast<const float*>(pg + INDEXER_PAGE_K_BYTES);
+            double total = 0.0;
+            for (int h = 0; h < 8; ++h) {
+                double dot = 0.0;
+                const uint8_t* qrow = h_q.data() + (static_cast<size_t>(0) * 8 + h) * 128;
+                for (int d = 0; d < 128; ++d) {
+                    dot += static_cast<double>(fp8_to_float(qrow[d])) * static_cast<double>(fp8_to_float(krow[d]));
+                }
+                double relu = std::max(0.0, dot);
+                total += static_cast<double>(h_w[h]) * relu;
+            }
+            double cpu = total * static_cast<double>(sc[off]);
+            cpu_max = std::max(cpu_max, std::fabs(cpu - static_cast<double>(sc_test[jj])));
+            cpu_max = std::max(cpu_max, std::fabs(cpu - static_cast<double>(sc_ref[jj])));
+        }
+        double cpu_tol = std::max(1e-4, cal_tol * 16.0);
+        check_pass("DSA8 Wide8 CPU reference formula calibration", cpu_max <= cpu_tol, cpu_max, "max_abs_diff");
+    }
+
+    auto check_pair_label = [&](const char* name, const SmqaLaneBatch& sb,
+                                const std::vector<std::vector<uint32_t>>& pages) {
+        auto [max_abs, bad] = run_pair(sb, pages, cal_tol, topk_tol);
+        check_pass(name, max_abs <= cal_tol && bad == 0, max_abs, "max_abs_diff/bad_topk");
+        return max_abs;
+    };
+
+    // --- Mixed R=1..6 lanes, inactive low rows, and page boundary crossing ---
+    {
+        std::vector<int> rows{1, 2, 3, 4, 5, 6};
+        std::vector<int> spos{2050, 2046, 2046, 2557, 2054, 2043};
+        std::vector<std::vector<uint32_t>> pages;
+        fill_long_pages(rows, spos, pages);
+        SmqaLaneBatch sb{};
+        make_batch(rows, spos, pages, sb);
+        check_pair_label("DSA8 Wide8 mixed R=1..6/boundary parity", sb, pages);
+    }
+
+    // --- Runtime R>6 guard/fallback path (R=7) and fused multi 5-row lane t=4 coverage ---
+    {
+        std::vector<int> rows{7}, spos{2050};
+        std::vector<std::vector<uint32_t>> pages;
+        fill_long_pages(rows, spos, pages);
+        SmqaLaneBatch sb{};
+        make_batch(rows, spos, pages, sb);
+        check_pair_label("DSA8 Wide8 runtime R=7 bounded-batch parity", sb, pages);
+    }
+    {
+        std::vector<int> rows{2, 5}, spos{2050, 2051};
+        std::vector<std::vector<uint32_t>> pages;
+        fill_long_pages(rows, spos, pages);
+        SmqaLaneBatch sb{};
+        make_batch(rows, spos, pages, sb);
+        double md = check_pair_label("DSA8 Fused-row5 max_rows=5 wide8 parity", sb, pages);
+        int vl4 = sb.start_pos[1] + 4 + 1;
+        std::vector<int32_t> tk4(TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(tk4.data(), d_tk_wide + (sb.row0[1] + 4) * TOPK,
+                                 TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> seen(vl4, 0);
+        int bad4 = 0;
+        for (int i = 0; i < TOPK; ++i) {
+            int idx = tk4[i];
+            if (idx < 0 || idx >= vl4 || seen[idx]) bad4++;
+            else seen[idx] = 1;
+        }
+        check_pass("DSA8 Fused-row5 lane t=4 top-k grid covered", bad4 == 0 && md <= cal_tol, bad4, "bad_idx");
+    }
+
+    // --- TP2 row-cap matrix (32/33/36/48/56/64) ---
+    struct CapCase { const char* name; std::vector<int> rows; int start; };
+    const std::vector<CapCase> cap_cases = {
+        {"DSA8 RowCap T=32 wide8",                 {4,4,4,4,4,4,4,4},         2050},
+        {"DSA8 RowCap T=33 TP2 accepted",          {5,4,4,4,4,4,4,4},         2050},
+        {"DSA8 RowCap T=36 6-slot R6",             {6,6,6,6,6,6},             2050},
+        {"DSA8 RowCap T=48 8-slot R6",             {6,6,6,6,6,6,6,6},         2050},
+        {"DSA8 RowCap T=56 8-slot R7",             {7,7,7,7,7,7,7,7},         2050},
+        {"DSA8 RowCap T=64 16-lane R4",            {4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4}, 2050},
+    };
+    for (const auto& cc : cap_cases) {
+        std::vector<int> spos(cc.rows.size(), cc.start);
+        std::vector<std::vector<uint32_t>> pages;
+        fill_long_pages(cc.rows, spos, pages);
+        SmqaLaneBatch sb{};
+        make_batch(cc.rows, spos, pages, sb);
+        check_pair_label(cc.name, sb, pages);
+    }
+
+    // --- Plan8 builder invariants and fallback safety (actual engine helper) ---
+    auto validate_plan_coverage = [&](const SmqaLaneBatch& sb,
+                                      const DsaSharedPlan8& pl) -> bool {
+        if (pl.use_shared != 1 || pl.num_spans <= 0 || pl.num_spans > DsaSharedPlan8::MAX_SPANS) return false;
+        int cum = 0;
+        for (int s = 0; s < pl.num_spans; ++s) {
+            const DsaSharedSpan8& sp = pl.spans[s];
+            if (sp.n_q <= 0 || sp.n_q > DSA_SHARED8_MAX_Q) return false;
+            if (sp.tile_end <= sp.tile_begin) return false;
+            cum += sp.tile_end - sp.tile_begin;
+            if (sp.tile_prefix_end != cum) return false;
+        }
+        if (cum != pl.total_tiles) return false;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            int R = sb.rows[l];
+            int sp0 = sb.start_pos[l];
+            int aq = 0;
+            for (int t = 0; t < R; ++t) if (sp0 + t + 1 > TOPK) aq++;
+            if (aq == 0) continue;
+            int expected_end = (sp0 + R + 31) >> 5;
+            int ib[DsaSharedPlan8::MAX_SPANS], ie[DsaSharedPlan8::MAX_SPANS];
+            int n = 0;
+            for (int s = 0; s < pl.num_spans; ++s) {
+                const DsaSharedSpan8& sp = pl.spans[s];
+                int cnt = 0;
+                for (int q = 0; q < sp.n_q; ++q) {
+                    for (int t = 0; t < R; ++t) {
+                        if (sp0 + t + 1 > TOPK && sp.q_row[q] == sb.row0[l] + t) { cnt++; break; }
+                    }
+                }
+                if (cnt == 0) continue;
+                if (cnt != aq || n >= DsaSharedPlan8::MAX_SPANS) return false;
+                ib[n] = sp.tile_begin; ie[n] = sp.tile_end; n++;
+            }
+            if (n == 0) return false;
+            for (int a = 1; a < n; ++a) {
+                int b0 = ib[a], e0 = ie[a], k = a - 1;
+                while (k >= 0 && ib[k] > b0) { ib[k + 1] = ib[k]; ie[k + 1] = ie[k]; --k; }
+                ib[k + 1] = b0; ie[k + 1] = e0;
+            }
+            int cur = 0;
+            for (int a = 0; a < n; ++a) {
+                if (ib[a] != cur || ie[a] <= ib[a] || ie[a] > expected_end) return false;
+                cur = ie[a];
+            }
+            if (cur != expected_end) return false;
+        }
+        return true;
+    };
+
+    const uint8_t* fake_idx = reinterpret_cast<const uint8_t*>(0x1000);
+    auto make_synthetic_batch = [&](int lanes, int rows, int start) {
+        SmqaLaneBatch sb{};
+        sb.num_lanes = lanes;
+        sb.max_rows = rows;
+        sb.total_rows = lanes * rows;
+        sb.score_stride = SCORE_STR;
+        sb.kv_layer_stride_rows = PAGE_CAP * KV_PAGE_TOKENS;
+        for (int l = 0; l < lanes; ++l) {
+            sb.row0[l] = l * rows;
+            sb.rows[l] = rows;
+            sb.start_pos[l] = start + l * 3;
+            sb.idx_cache[l] = const_cast<uint8_t*>(fake_idx);
+            sb.page_table[l] = reinterpret_cast<const uint32_t*>(0x2000 + l * 0x100);
+        }
+        return sb;
+    };
+
+    DsaSharedPlan8 pl4r4{};
+    {
+        SmqaLaneBatch sb = make_synthetic_batch(4, 4, 9 * 256 + 10);
+        std::vector<std::vector<uint32_t>> slot_pages(4);
+        int sid[32];
+        for (int l = 0; l < 4; ++l) {
+            sid[l] = l;
+            for (int p = 0; p < 9; ++p) slot_pages[l].push_back(perm[p]);
+            slot_pages[l].push_back(perm[20 + l]);
+        }
+        build_dsa_shared_plan8_host(sb, sid, TOPK, slot_pages, true, pl4r4);
+        bool cov = validate_plan_coverage(sb, pl4r4);
+        bool ok = pl4r4.use_shared == 1 && pl4r4.num_spans == 5 &&
+                  pl4r4.spans[0].n_q == 16 && pl4r4.spans[0].tile_end == 72 && cov;
+        check_pass("DSA8 Plan8 C=4 R4 cap16 boundary+exact coverage", ok, pl4r4.use_shared ? pl4r4.spans[0].n_q : -1, "n_q");
+    }
+    {
+        SmqaLaneBatch sb = make_synthetic_batch(4, 6, 10 * 256 + 20);
+        std::vector<std::vector<uint32_t>> slot_pages(4);
+        int sid[32];
+        for (int l = 0; l < 4; ++l) {
+            sid[l] = l;
+            for (int p = 0; p < 10; ++p) slot_pages[l].push_back(perm[p]);
+            slot_pages[l].push_back(perm[30 + l]);
+        }
+        DsaSharedPlan8 pl6{};
+        build_dsa_shared_plan8_host(sb, sid, TOPK, slot_pages, true, pl6);
+        bool cov = validate_plan_coverage(sb, pl6);
+        bool ok = pl6.use_shared == 1 && pl6.num_spans >= 6 &&
+                  pl6.spans[0].n_q == 12 && pl6.spans[1].n_q == 12 && cov;
+        check_pass("DSA8 Plan8 C=4 R6 splits into two 12-row spans", ok, pl6.num_spans, "spans");
+    }
+    {
+        SmqaLaneBatch sb = make_synthetic_batch(4, 4, 9 * 256 + 10);
+        std::vector<std::vector<uint32_t>> slot_pages(4);
+        int sid[32];
+        for (int l = 0; l < 4; ++l) {
+            sid[l] = l;
+            for (int p = 0; p < 9; ++p) slot_pages[l].push_back(perm[p]);
+            slot_pages[l].push_back(perm[20 + l]);
+        }
+        auto expect_fallback = [&](const char* label, const SmqaLaneBatch& xsb, const int* xsid,
+                                   const std::vector<std::vector<uint32_t>>& xpages, bool paged) {
+            DsaSharedPlan8 p{};
+            build_dsa_shared_plan8_host(xsb, xsid, TOPK, xpages, paged, p);
+            bool ok = p.use_shared == 0 && p.num_spans == 0 && p.total_tiles == 0;
+            check_pass(label, ok, p.use_shared, "use_shared");
+        };
+        SmqaLaneBatch missing = sb; missing.page_table[1] = nullptr;
+        expect_fallback("DSA8 Plan8 missing page_table fallback", missing, sid, slot_pages, true);
+        int bad_sid[32]; for (int l = 0; l < 4; ++l) bad_sid[l] = sid[l]; bad_sid[1] = -1;
+        expect_fallback("DSA8 Plan8 invalid slot id fallback", sb, bad_sid, slot_pages, true);
+        auto short_pages = slot_pages; short_pages[1].resize(2);
+        expect_fallback("DSA8 Plan8 short slot pages fallback", sb, sid, short_pages, true);
+        expect_fallback("DSA8 Plan8 flat/identity mode fallback", sb, sid, slot_pages, false);
+        auto unique_pages = slot_pages;
+        for (int l = 0; l < 4; ++l) {
+            unique_pages[l].clear();
+            for (int p = 0; p < 10; ++p) unique_pages[l].push_back(perm[(l * 16 + p) % PAGE_CAP]);
+        }
+        expect_fallback("DSA8 Plan8 no shared prefix fallback", sb, sid, unique_pages, true);
+
+        SmqaLaneBatch big = make_synthetic_batch(2, 17, 2050);
+        std::vector<std::vector<uint32_t>> big_pages(2);
+        for (int l = 0; l < 2; ++l) for (int p = 0; p < 20; ++p) big_pages[l].push_back(perm[p]);
+        int big_sid[32] = {0, 1};
+        expect_fallback("DSA8 Plan8 act_q>16 fallback", big, big_sid, big_pages, true);
+    }
+
+    // --- Shared8 kernel parity (4 lanes R4/R6) + internal fallback + graph replay ---
+    auto run_shared_case = [&](const char* label, const SmqaLaneBatch& sb,
+                               const std::vector<std::vector<uint32_t>>& slot_pages,
+                               const DsaSharedPlan8& pl, bool expect_use_shared) -> int {
+        upload_pt(sb, slot_pages);
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(d_pl, &pl, sizeof(DsaSharedPlan8), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemset(d_sc_ref, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemset(d_sc_sh, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemset(d_tk_ref, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMemset(d_tk_sh, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+        launch_dsa_indexer_score_topk_lanes_dev_tp2(
+            d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, LAYER_IDX, true,
+            d_sc_ref, d_tk_ref, TOPK, stream, sb.total_rows, nullptr, 8);
+        launch_dsa_indexer_score_topk_lanes_dev_tp2(
+            d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, LAYER_IDX, true,
+            d_sc_sh, d_tk_sh, TOPK, stream, sb.total_rows, d_pl, 8);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> sc_ref(static_cast<size_t>(MAX_ROWS) * SCORE_STR), sc_sh(static_cast<size_t>(MAX_ROWS) * SCORE_STR);
+        std::vector<int32_t> tk_ref(static_cast<size_t>(MAX_ROWS) * TOPK), tk_sh(static_cast<size_t>(MAX_ROWS) * TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(sc_ref.data(), d_sc_ref, sc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(sc_sh.data(), d_sc_sh, sc_sh.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_ref.data(), d_tk_ref, tk_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(tk_sh.data(), d_tk_sh, tk_sh.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        int bit_diffs = 0;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            for (int t = 0; t < sb.rows[l]; ++t) {
+                int r = sb.row0[l] + t;
+                int vlen = sb.start_pos[l] + t + 1;
+                if (vlen <= TOPK) continue;
+                for (int j = 0; j < vlen; ++j) {
+                    if (sc_ref[r * SCORE_STR + j] != sc_sh[r * SCORE_STR + j]) bit_diffs++;
+                }
+            }
+        }
+        int bad = validate_topk(sb, sc_ref, sc_sh, tk_ref, tk_sh, topk_tol);
+        bool plan_ok = (pl.use_shared != 0) == expect_use_shared;
+        check_pass(label, bit_diffs == 0 && bad == 0 && plan_ok, static_cast<double>(bit_diffs + bad), "bit_diffs/bad_topk");
+        return bit_diffs + bad;
+    };
+
+    {
+        SmqaLaneBatch sb{};
+        std::vector<std::vector<uint32_t>> pages(4);
+        std::vector<int> rows(4, 4);
+        std::vector<int> spos{9 * 256 + 10, 9 * 256 + 13, 9 * 256 + 16, 9 * 256 + 19};
+        int sid[32] = {0,1,2,3};
+        for (int l = 0; l < 4; ++l) {
+            pages[l].resize(10);
+            for (int p = 0; p < 9; ++p) pages[l][p] = perm[p];
+            pages[l][9] = perm[20 + l];
+        }
+        make_batch(rows, spos, pages, sb);
+        DsaSharedPlan8 pl{};
+        build_dsa_shared_plan8_host(sb, sid, TOPK, pages, true, pl);
+        bool cov = validate_plan_coverage(sb, pl);
+        check_pass("DSA8 Plan8 device C=4 R4 coverage", cov, cov ? 0.0 : 1.0, "coverage_err");
+        run_shared_case("DSA8 Shared8 vs wide8 C=4 R4 parity", sb, pages, pl, true);
+
+        DsaSharedPlan8 zero{};
+        run_shared_case("DSA8 Shared8 non-null use_shared=0 fallback", sb, pages, zero, false);
+
+        // Graph capture with fixed plan8 pointer and replay across 3 dynamic plan states.
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        launch_dsa_indexer_score_topk_lanes_dev_tp2(
+            d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, LAYER_IDX, true,
+            d_sc_sh, d_tk_sh, TOPK, stream, sb.total_rows, d_pl, 8);
+        NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        int replay_diffs = 0;
+        for (int step = 0; step < 3; ++step) {
+            SmqaLaneBatch sb_step{};
+            std::vector<std::vector<uint32_t>> pages_step(4);
+            if (step == 2) {
+                for (int l = 0; l < 4; ++l) {
+                    pages_step[l].resize(11);
+                    for (int p = 0; p < 10; ++p) pages_step[l][p] = perm[(l < 2 ? 30 : 40) + p];
+                    pages_step[l][10] = perm[50 + l];
+                }
+                rows = {4,4,4,4};
+                spos = {10 * 256 + 20, 10 * 256 + 23, 10 * 256 + 26, 10 * 256 + 29};
+            } else {
+                pages_step = pages;
+                rows = {4,4,4,4};
+                spos = {9 * 256 + 10, 9 * 256 + 13, 9 * 256 + 16, 9 * 256 + 19};
+            }
+            make_batch(rows, spos, pages_step, sb_step);
+            DsaSharedPlan8 pl_step{};
+            if (step != 1) build_dsa_shared_plan8_host(sb_step, sid, TOPK, pages_step, true, pl_step);
+            upload_pt(sb_step, pages_step);
+            NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb_step, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(d_pl, &pl_step, sizeof(DsaSharedPlan8), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemset(d_sc_ref, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+            NC_CUDA_CHECK(cudaMemset(d_sc_sh, 0, static_cast<size_t>(MAX_ROWS) * SCORE_STR * sizeof(float)));
+            NC_CUDA_CHECK(cudaMemset(d_tk_ref, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMemset(d_tk_sh, 0, static_cast<size_t>(MAX_ROWS) * TOPK * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+            launch_dsa_indexer_score_topk_lanes_dev_tp2(
+                d_q, d_w, d_sb, sb_step.num_lanes, sb_step.max_rows, LAYER_IDX, true,
+                d_sc_ref, d_tk_ref, TOPK, stream, sb_step.total_rows, nullptr, 8);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> sc_ref(static_cast<size_t>(MAX_ROWS) * SCORE_STR), sc_sh(static_cast<size_t>(MAX_ROWS) * SCORE_STR);
+            std::vector<int32_t> tk_ref(static_cast<size_t>(MAX_ROWS) * TOPK), tk_sh(static_cast<size_t>(MAX_ROWS) * TOPK);
+            NC_CUDA_CHECK(cudaMemcpy(sc_ref.data(), d_sc_ref, sc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(sc_sh.data(), d_sc_sh, sc_sh.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(tk_ref.data(), d_tk_ref, tk_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(tk_sh.data(), d_tk_sh, tk_sh.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            for (int l = 0; l < sb_step.num_lanes; ++l) {
+                for (int t = 0; t < sb_step.rows[l]; ++t) {
+                    int r = sb_step.row0[l] + t;
+                    int vlen = sb_step.start_pos[l] + t + 1;
+                    for (int j = 0; j < vlen; ++j) {
+                        if (sc_ref[r * SCORE_STR + j] != sc_sh[r * SCORE_STR + j]) replay_diffs++;
+                    }
+                }
+            }
+            replay_diffs += validate_topk(sb_step, sc_ref, sc_sh, tk_ref, tk_sh, topk_tol);
+        }
+        cudaGraphExecDestroy(exec);
+        check_pass("DSA8 Shared8 single-graph 3-plan-state replay", replay_diffs == 0,
+                   static_cast<double>(replay_diffs), "bit_diffs");
+    }
+    {
+        SmqaLaneBatch sb{};
+        std::vector<std::vector<uint32_t>> pages(4);
+        std::vector<int> rows(4, 6);
+        std::vector<int> spos{10 * 256 + 20, 10 * 256 + 24, 10 * 256 + 28, 10 * 256 + 32};
+        int sid[32] = {0,1,2,3};
+        for (int l = 0; l < 4; ++l) {
+            pages[l].resize(11);
+            for (int p = 0; p < 10; ++p) pages[l][p] = perm[p];
+            pages[l][10] = perm[20 + l];
+        }
+        make_batch(rows, spos, pages, sb);
+        DsaSharedPlan8 pl{};
+        build_dsa_shared_plan8_host(sb, sid, TOPK, pages, true, pl);
+        bool cov = validate_plan_coverage(sb, pl);
+        check_pass("DSA8 Plan8 device C=4 R6 coverage+split", cov, cov ? 0.0 : 1.0, "coverage_err");
+        run_shared_case("DSA8 Shared8 vs wide8 C=4 R6 parity", sb, pages, pl, true);
+    }
+    {
+        SmqaLaneBatch sb{};
+        std::vector<std::vector<uint32_t>> pages(1);
+        std::vector<int> rows{7}, spos{2050};
+        pages[0].resize(9);
+        for (int p = 0; p < 8; ++p) pages[0][p] = perm[p];
+        pages[0][8] = perm[21];
+        make_batch(rows, spos, pages, sb);
+        DsaSharedPlan8 zero{};
+        run_shared_case("DSA8 Shared8 R=7 fallback parity", sb, pages, zero, false);
+    }
+    {
+        // All-zero Q -> all-equal scores across all keys (exact tie / validity handling).
+        NC_CUDA_CHECK(cudaMemset(d_q, 0, h_q.size()));
+        SmqaLaneBatch sb{};
+        std::vector<std::vector<uint32_t>> pages(1);
+        std::vector<int> rows{4}, spos{2050};
+        pages[0].resize(9);
+        for (int p = 0; p < 9; ++p) pages[0][p] = perm[p];
+        make_batch(rows, spos, pages, sb);
+        check_pair_label("DSA8 Wide8 all-equal/all-zero tie parity", sb, pages);
+    }
+
+    // --- Generic-emit + TP2 alias-pool regression (actual Flash TP2 geometry) ---
+    {
+        ModelConfig fcfg{};
+        fcfg.profile = ModelProfile::FLASH_422B;
+        fcfg.dim = 5632;
+        fcfg.attn_n_heads = 32;
+        fcfg.attn_n_kv_heads = 1;
+        fcfg.attn_head_dim = 256;
+        fcfg.dsa_n_heads = 8;
+        fcfg.dsa_head_dim = 128;
+        fcfg.moe_top_k = 10;
+        fcfg.moe_expert_hidden_dim = 7168;
+        bool ok = fcfg.local_attn_heads(2) == 16 &&
+                  fcfg.local_attn_q_dim(2) == 4096 &&
+                  fcfg.local_smqa_qkv_dim(2) == 4608 &&
+                  fcfg.dsa_kw_dim() == 136 &&
+                  fcfg.local_gdp_heads(2) * fcfg.gdp_v_head_dim == fcfg.local_gdp_out_dim(2);
+        check_pass("DSA8 Generic-emit Flash TP2 shape regression", ok,
+                   static_cast<double>(fcfg.local_smqa_qkv_dim(2)), "qkv_local");
+
+        const int decode_row_cap = 64;
+        const int moe_h_loc = fcfg.local_moe_expert_hidden(2);
+        const auto al1m = [](size_t x) -> size_t { return (x + (1ULL << 20) - 1) & ~((1ULL << 20) - 1); };
+        const size_t decode_moe_inter_bytes =
+            static_cast<size_t>(decode_row_cap) * static_cast<size_t>(fcfg.moe_top_k) *
+            static_cast<size_t>(moe_h_loc);
+        const size_t off_sao = al1m(std::max<size_t>(2ULL << 20, decode_moe_inter_bytes));
+        int alias_bad = (off_sao & ((1ULL << 20) - 1)) != 0;
+        for (int T = 59; T <= 64; ++T) {
+            const size_t inter_bytes =
+                static_cast<size_t>(T) * static_cast<size_t>(fcfg.moe_top_k) * static_cast<size_t>(moe_h_loc);
+            if (off_sao < inter_bytes) alias_bad++;
+        }
+        check_pass("DSA8 Alias pool T=59..64 off_sao invariant", alias_bad == 0 && off_sao >= (3ULL << 20),
+                   static_cast<double>(off_sao >> 20), "off_sao_MiB");
+    }
+
+    cudaFree(d_idx_pool); cudaFree(d_ptables); cudaFree(d_q); cudaFree(d_w);
+    cudaFree(d_sc_ref); cudaFree(d_sc_wide); cudaFree(d_sc_sh);
+    cudaFree(d_tk_ref); cudaFree(d_tk_wide); cudaFree(d_tk_sh);
+    cudaFree(d_sb); cudaFree(d_pl);
+}
+
 // ============================================================================
 // Suite 37: Round 2 Flash Decode GEMV/TC Parity (MXFP8 BN=16 + rem=20/24, BF16 BN=16, MXFP4 M=2..4)
 // ============================================================================
@@ -13631,6 +14355,7 @@ int main(int argc, char** argv) {
     test_flash_sharded_bf16_nosplitk(lt, stream);
     test_flash_p4_dist_stoch_verify(stream);
     test_flash_p6_dsa_8h_dev(stream);
+    test_dsa_wide8_plan8_and_rowcaps(stream);
     test_flash_r2_quant_gemm(lt, stream);
     test_flash_r2_prefill_kernels(stream);
     test_flash_r5_seq_prefill_parity(lt, stream);
