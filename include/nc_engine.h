@@ -17,6 +17,7 @@
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_prefill_chunk.h"
+#include "nc_upload_ring.h"
 #include "nc_vision.h"
 
 namespace nc {
@@ -485,6 +486,7 @@ private:
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
+    PinnedUploadRing upload_ring_;
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;

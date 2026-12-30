@@ -108,9 +108,12 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
     if (from_page == 0) {
         const int copy_n = std::min(total, table_stride);
         if (copy_n > 0) {
-            NC_CUDA_CHECK(cudaMemcpyAsync(
-                tbl, sp.data(), static_cast<size_t>(copy_n) * sizeof(uint32_t),
-                cudaMemcpyHostToDevice, stream));
+            const size_t bytes = static_cast<size_t>(copy_n) * sizeof(uint32_t);
+            if (upload_ring != nullptr) {
+                upload_ring->upload(tbl, sp.data(), bytes, stream);
+            } else {
+                NC_CUDA_CHECK(cudaMemcpyAsync(tbl, sp.data(), bytes, cudaMemcpyHostToDevice, stream));
+            }
         }
         if (copy_n < table_stride) {
             NC_CUDA_CHECK(cudaMemsetAsync(
@@ -120,12 +123,16 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
         return;
     }
     if (from_page >= total) return;
-    size_t count = static_cast<size_t>(total - from_page);
-    NC_CUDA_CHECK(cudaMemcpyAsync(
-        tbl + from_page,
-        sp.data() + from_page,
-        count * sizeof(uint32_t),
-        cudaMemcpyHostToDevice, stream));
+    const size_t bytes = static_cast<size_t>(total - from_page) * sizeof(uint32_t);
+    if (upload_ring != nullptr) {
+        upload_ring->upload(tbl + from_page, sp.data() + from_page, bytes, stream);
+    } else {
+        NC_CUDA_CHECK(cudaMemcpyAsync(
+            tbl + from_page,
+            sp.data() + from_page,
+            bytes,
+            cudaMemcpyHostToDevice, stream));
+    }
 }
 
 bool KvPagePool::verify_invariants() const {
@@ -979,6 +986,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         }
 
         kv_pool_.allocate(actual_pages, actual_slots, rt.max_seq_len, n_smqa_tot);
+        kv_pool_.upload_ring = &upload_ring_;
         slots_.resize(actual_slots);
         for (int s = 0; s < actual_slots; ++s) {
             slots_[s].allocate(weights_.cfg, rt.max_seq_len, true, tp);
@@ -10977,9 +10985,8 @@ GenerationStats NemoChonkEngine::generate(
                 }
             }
             NC_CUDA_CHECK(cudaMalloc(&d_img_embed_idx_full, prompt_ids.size() * sizeof(int)));
-            NC_CUDA_CHECK(cudaMemcpyAsync(d_img_embed_idx_full, h_img_idx.data(),
-                                          prompt_ids.size() * sizeof(int),
-                                          cudaMemcpyHostToDevice, main_stream_));
+            upload_ring_.upload(d_img_embed_idx_full, h_img_idx.data(),
+                                prompt_ids.size() * sizeof(int), main_stream_);
         }
     }
 
@@ -13134,9 +13141,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 NC_CUDA_CHECK(cudaMalloc(&sess.d_img_embed_idx_full, sess.req.prompt_ids.size() * sizeof(int)));
                                 sess.owns_img_idx = true;
                             }
-                            NC_CUDA_CHECK(cudaMemcpyAsync(sess.d_img_embed_idx_full, h_img_idx.data(),
-                                                          sess.req.prompt_ids.size() * sizeof(int),
-                                                          cudaMemcpyHostToDevice, main_stream_));
+                            upload_ring_.upload(sess.d_img_embed_idx_full, h_img_idx.data(),
+                                                sess.req.prompt_ids.size() * sizeof(int), main_stream_);
                             sess.vision_pending = false;
                             vis_cursor = {};
                             break;
@@ -15945,10 +15951,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // Execute ONE single batched MTP KV catch-up pass across ALL lanes that need it!
         // Round 2 Step 2.2: Cache-only MTP skips Q[0..4095], DSA scoring, SMQA attn, wo, shared & routed MoE!
         if (total_catchup_rows > 0) {
-            for (int i = 0; i < total_catchup_rows; ++i) scratch_.h_pin_toks[i] = h_catchup_toks[i];
-            NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_tokens, scratch_.h_pin_toks,
-                                          static_cast<size_t>(total_catchup_rows) * sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, main_stream_));
+            upload_ring_.upload(scratch_.d_tokens, h_catchup_toks.data(),
+                                static_cast<size_t>(total_catchup_rows) * sizeof(int32_t), main_stream_);
             if (env_mtp_cache_only) {
                 forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h,
                                              catchup_lanes.data(), static_cast<int>(catchup_lanes.size()),
@@ -16287,9 +16291,8 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 const int num_slots = static_cast<int>(slots_.size());
                 DraftLaneDesc* d_dd = scratch_.d_draft_descs + draft_depth * num_slots;
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    d_dd, payload.data(), static_cast<size_t>(B_d) * sizeof(DraftLaneDesc),
-                    cudaMemcpyHostToDevice, main_stream_));
+                upload_ring_.upload(
+                    d_dd, payload.data(), static_cast<size_t>(B_d) * sizeof(DraftLaneDesc), main_stream_);
                 run_lm_head_draft_dist(B_d, use_draft, draft_depth, active_props, max_local_k, nullptr, d_dd, use_pca);
                 break;
             }
@@ -16298,17 +16301,16 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 int B = hdr.b;
                 uint32_t copy_mask = static_cast<uint32_t>(hdr.c);
                 const size_t rows_bytes = static_cast<size_t>(R) * sizeof(ParallelVerifyRowDesc);
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_.d_pv_rows, payload.data(), rows_bytes, cudaMemcpyHostToDevice, main_stream_));
+                upload_ring_.upload(scratch_.d_pv_rows, payload.data(), rows_bytes, main_stream_);
                 if (copy_mask != 0u && payload.size() >= rows_bytes + static_cast<size_t>(B * Scratchpad::WIN_STRIDE) * sizeof(int32_t)) {
                     const int32_t* h_win = reinterpret_cast<const int32_t*>(payload.data() + rows_bytes);
                     for (int l = 0; l < B && l < 32; ++l) {
                         if ((copy_mask >> l) & 1u) {
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
+                            upload_ring_.upload(
                                 scratch_.d_verify_window + l * Scratchpad::WIN_STRIDE,
                                 h_win + l * Scratchpad::WIN_STRIDE,
                                 static_cast<size_t>(Scratchpad::WIN_STRIDE) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, main_stream_));
+                                main_stream_);
                         }
                     }
                 }

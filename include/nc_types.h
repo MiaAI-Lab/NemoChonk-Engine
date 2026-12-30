@@ -288,6 +288,8 @@ struct PrefixCheckpoint {
     __nv_bfloat16* last_hidden      = nullptr; // [3072] BF16 (6 KiB)
 };
 
+class PinnedUploadRing;
+
 // Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + Planar IndexPage Pool
 //   Physical pool layout:
 //     kv_base  : [9, page_capacity, 135168] uint8 (256 rows x 528 B per page)
@@ -306,6 +308,7 @@ struct KvPagePool {
     std::vector<uint32_t> refcount;
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
+    PinnedUploadRing* upload_ring = nullptr;
 
     void allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9);
     void free_all();
