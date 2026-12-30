@@ -434,6 +434,51 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def _recover_reasoning_calls(tokenizer: Any, gen_ids: list[int], tools: Any, in_think: bool) -> list[dict[str, Any]]:
+    """Calls the model made without closing [THINK] first, which would otherwise end the turn as reasoning.
+
+    Only for a reply that is still thinking when it ends. The call must start with the real [TOOL_CALLS]
+    token (not the same characters typed out), run to the very end of the reply, name an offered tool and
+    carry a complete JSON object. Anything else stays reasoning.
+    """
+    think_open = tokenizer.special_id("[THINK]")
+    think_close = tokenizer.special_id("[/THINK]")
+    call_id = tokenizer.special_id("[TOOL_CALLS]")
+    starts: list[int] = []
+    for i, tok in enumerate(gen_ids):
+        if tok == think_open:
+            in_think, starts = True, []
+        elif tok == think_close:
+            in_think, starts = False, []
+        elif tok == call_id and in_think:
+            starts.append(i)
+    if not in_think or not starts:
+        return []
+    names = {t.get("function", {}).get("name") for t in tools or [] if isinstance(t, dict)}
+    decoder = json.JSONDecoder()
+    for start in starts:
+        text = tokenizer.decode_ids(gen_ids[start:], skip_special=False).replace("</s>", "").rstrip()
+        calls: list[dict[str, Any]] = []
+        while text.startswith("[TOOL_CALLS]"):
+            head, sep, rest = text[len("[TOOL_CALLS]"):].partition("[ARGS]")
+            name, _, given_id = head.partition("[CALL_ID]")
+            name, rest = name.strip(), rest.lstrip()
+            if not sep or name not in names:
+                break
+            try:
+                args, end = decoder.raw_decode(rest)
+            except (ValueError, RecursionError):
+                break
+            if not isinstance(args, dict):
+                break
+            calls.append({"id": given_id.strip() or new_call_id(), "type": "function",
+                          "function": {"name": name, "arguments": rest[:end]}})
+            text = rest[end:].lstrip()
+        if calls and not text:
+            return calls
+    return []
+
+
 class _ToolCallStreamer:
     """Incrementally converts Mistral Tekken v15 `[TOOL_CALLS]` tokens into OpenAI SSE deltas.
 
@@ -1196,6 +1241,7 @@ def make_handler(
                     stream_closed = False
                     finished = False
                     saw_eos = False
+                    seen_ids: list[int] = []
                     for ev in _generate(client, req, think_ids, budget, in_think=open_think):
                         if ev.get("keepalive"):
                             if sse_buf:
@@ -1213,6 +1259,7 @@ def make_handler(
                                 saw_eos = True
                                 continue
                             stream_gen_toks += 1
+                            seen_ids.append(tok)
                             if utf8_pending and tok < tokenizer.num_special:
                                 n_left = len(utf8_pending)
                                 leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
@@ -1339,6 +1386,14 @@ def make_handler(
                                     finish_reason = "tool_calls" if saw_eos else "length"
                                 elif leftover_content:
                                     _append_delta({"content": leftover_content})
+                            elif saw_eos and no_call is None:
+                                calls = _recover_reasoning_calls(tokenizer, seen_ids, body.get("tools"), open_think)
+                                if calls:
+                                    if one_call:
+                                        calls = calls[:1]
+                                    _emit_tc_deltas([{"index": i, **c} for i, c in enumerate(calls)])
+                                    finish_reason = "tool_calls"
+                                    print(f"[http] recovered {len(calls)} tool call(s) from reasoning", flush=True)
                             if pending_stop_buf:
                                 truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
                                 pending_stop_buf = ""
@@ -1410,6 +1465,8 @@ def make_handler(
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(
                         [think_ids[0], *gen_ids] if open_think else gen_ids)
+                    if saw_eos and no_call is None and not tool_calls:
+                        tool_calls = _recover_reasoning_calls(tokenizer, gen_ids, body.get("tools"), open_think)
                     if stop_seqs and content:
                         content, matched_stop = _find_stop_sequence(content, stop_seqs)
                         if matched_stop is not None:
