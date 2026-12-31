@@ -17048,7 +17048,7 @@ void test_pca_bd58(cudaStream_t stream, bool run_bench) {
         NC_CUDA_CHECK(cudaMemcpy(lm.data, h_lm.data(), h_lm.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(d_descs, h_descs.data(), h_descs.size() * sizeof(DraftLaneDesc), cudaMemcpyHostToDevice));
 
-        auto run_locked = [&](int B_d, int eff_K, bool single_pass,
+        auto run_locked = [&](int B_d, int eff_K, int env_mode,
                               std::vector<float>& proj,
                               std::vector<int32_t>& ids,
                               std::vector<float>& logits,
@@ -17062,7 +17062,8 @@ void test_pca_bd58(cudaStream_t stream, bool run_bench) {
             cnts.resize(B_d);
             pslots.resize(B_d);
 
-            ::setenv("NC_PCA_BATCH8", single_pass ? "1" : "0", 1);
+            if (env_mode < 0) ::setenv("NC_PCA_BATCH8", "", 1);
+            else              ::setenv("NC_PCA_BATCH8", env_mode == 0 ? "0" : "1", 1);
             NC_CUDA_CHECK(cudaMemsetAsync(d_proj, 0xA5, proj.size() * sizeof(float), stream));
             NC_CUDA_CHECK(cudaMemsetAsync(d_sids, 0xA5, ids.size() * sizeof(int32_t), stream));
             NC_CUDA_CHECK(cudaMemsetAsync(d_slgt, 0xA5, logits.size() * sizeof(float), stream));
@@ -17129,6 +17130,36 @@ void test_pca_bd58(cudaStream_t stream, bool run_bench) {
                                   "PCA-BD58 B_d=%d TOP=%d strided=%d bit-exact ties",
                                   B_d, top, strided ? 1 : 0);
                     check_pass(name, diffs == 0, static_cast<double>(diffs), "bit_diffs");
+
+                    if (B_d >= 5) {
+                        std::vector<float> empty_proj, empty_logits;
+                        std::vector<int32_t> empty_ids, empty_cnts, empty_pslots;
+                        std::vector<RdmaSparsePair> empty_pairs;
+                        run_locked(B_d, eff_K, -1, empty_proj, empty_ids, empty_logits,
+                                   empty_pairs, empty_cnts, empty_pslots);
+                        int empty_diffs = 0;
+                        for (size_t i = 0; i < got_proj.size(); ++i) {
+                            if (std::memcmp(&got_proj[i], &empty_proj[i], sizeof(float)) != 0) ++empty_diffs;
+                        }
+                        for (size_t i = 0; i < got_ids.size(); ++i) {
+                            if (got_ids[i] != empty_ids[i]) ++empty_diffs;
+                        }
+                        for (size_t i = 0; i < got_logits.size(); ++i) {
+                            if (std::memcmp(&got_logits[i], &empty_logits[i], sizeof(float)) != 0) ++empty_diffs;
+                        }
+                        for (size_t i = 0; i < got_pairs.size(); ++i) {
+                            if (std::memcmp(&got_pairs[i], &empty_pairs[i], sizeof(RdmaSparsePair)) != 0) ++empty_diffs;
+                        }
+                        for (int b = 0; b < B_d; ++b) {
+                            if (got_cnts[b] != empty_cnts[b] || got_pslots[b] != empty_pslots[b]) ++empty_diffs;
+                        }
+                        char empty_name[128];
+                        std::snprintf(empty_name, sizeof(empty_name),
+                                      "PCA-BD58 B_d=%d TOP=%d strided=%d empty env defaults on",
+                                      B_d, top, strided ? 1 : 0);
+                        check_pass(empty_name, empty_diffs == 0,
+                                   static_cast<double>(empty_diffs), "bit_diffs");
+                    }
                 }
             }
         }
