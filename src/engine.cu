@@ -14851,6 +14851,9 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
     m.gpu_prefill_us_total    = gpu_prefill_us_total_.load(std::memory_order_relaxed);
+    m.request_prefill_us_total     = request_prefill_us_total_.load(std::memory_order_relaxed);
+    m.request_prefill_count_total  = request_prefill_count_total_.load(std::memory_order_relaxed);
+    m.request_prefill_tokens_total = request_prefill_tokens_total_.load(std::memory_order_relaxed);
     for (int i = 0; i < GPU_DECODE_BUCKETS; ++i) {
         m.gpu_decode_us_by_b[i] = gpu_decode_us_by_b_[i].load(std::memory_order_relaxed);
     }
@@ -15997,6 +16000,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 auto t1 = std::chrono::steady_clock::now();
                 sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                 sess.prefill_done = true;
+                record_request_prefill(sess.stats);
                 sess.t_decode_start = t1;
 
                 sess.stats.generated_tokens = 1;
@@ -16324,6 +16328,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.cur_tok = h_sampled[l];
                     sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                     sess.prefill_done = true;
+                    record_request_prefill(sess.stats);
                     sess.t_decode_start = t1;
                     sess.stats.generated_tokens = 1;
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);

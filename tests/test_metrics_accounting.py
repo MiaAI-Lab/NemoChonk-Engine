@@ -129,6 +129,23 @@ class MetricsAccountingTest(unittest.TestCase):
         self.assertIn("host wall time", helps["nemochonk_graph_capture_seconds_total"])
         self.assertIn("non-additive subset", helps["nemochonk_graph_capture_seconds_total"])
 
+    def test_request_prefill_totals_use_vllm_names(self):
+        lines = self.format_metrics({
+            "request_prefill_us_total": 2_500_000,
+            "request_prefill_count_total": 3,
+            "request_prefill_tokens_total": 15_000,
+        })
+        for name, total in (
+            ("vllm:request_prefill_time_seconds", 2.5),
+            ("vllm:request_prefill_kv_computed_tokens", 15_000),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(float(self.sample_value(lines, f"{name}_sum")), total)
+                self.assertEqual(self.sample_value(lines, f"{name}_count"), "3")
+
+    def test_request_prefill_totals_omitted_for_older_engines(self):
+        self.assertFalse(any("request_prefill" in line for line in self.format_metrics({})))
+
 
 if __name__ == "__main__":
     unittest.main()
