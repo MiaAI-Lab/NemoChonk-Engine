@@ -1217,6 +1217,7 @@ def make_handler(
 
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
+                reasoning_field = os.environ.get("NC_REASONING_FIELD", "reasoning_content") or "reasoning_content"
 
                 # Buffer forced calls until validated, including for SSE clients.
                 # Once headers have been sent we can't return a clean HTTP error.
@@ -1314,7 +1315,7 @@ def make_handler(
                                         _emit_tc_deltas(tc_streamer.feed(leftover))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
-                                        _append_delta({"reasoning": leftover})
+                                        _append_delta({reasoning_field: leftover})
                                     elif stop_seqs:
                                         pending_stop_buf += leftover
                                     else:
@@ -1377,7 +1378,7 @@ def make_handler(
                                 continue
                             if in_think:
                                 stream_reasoning_toks += n_emitted
-                                _append_delta({"reasoning": piece})
+                                _append_delta({reasoning_field: piece})
                             elif stop_seqs:
                                 pending_stop_buf += piece
                                 truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -1414,7 +1415,7 @@ def make_handler(
                                         _emit_tc_deltas(tc_streamer.feed(leftover))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
-                                        _append_delta({"reasoning": leftover})
+                                        _append_delta({reasoning_field: leftover})
                                     elif stop_seqs:
                                         pending_stop_buf += leftover
                                     else:
@@ -1519,7 +1520,7 @@ def make_handler(
                         tool_calls = tool_calls[:1]
                 msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
                 if reasoning is not None:
-                    msg["reasoning"] = reasoning
+                    msg[reasoning_field] = reasoning
                 if tool_calls:
                     msg["tool_calls"] = tool_calls
 
