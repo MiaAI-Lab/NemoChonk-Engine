@@ -72,6 +72,10 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
     uint64_t gpu_prefill_us_total    = 0;
+    // Completed prefills that computed at least one token (cache-served tokens excluded).
+    uint64_t request_prefill_us_total     = 0;
+    uint64_t request_prefill_count_total  = 0;
+    uint64_t request_prefill_tokens_total = 0;
     uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
     uint64_t gpu_idle_us_total       = 0;
     uint64_t gpu_overhead_us_total   = 0;
@@ -564,6 +568,16 @@ private:
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
     std::atomic<uint64_t> gpu_prefill_us_total_{0};
+    std::atomic<uint64_t> request_prefill_us_total_{0};
+    std::atomic<uint64_t> request_prefill_count_total_{0};
+    std::atomic<uint64_t> request_prefill_tokens_total_{0};
+    void record_request_prefill(const GenerationStats& s) {
+        const int computed = s.prompt_tokens - s.cached_tokens;
+        if (computed <= 0) return;
+        request_prefill_us_total_.fetch_add(static_cast<uint64_t>(s.prefill_ms * 1000.0), std::memory_order_relaxed);
+        request_prefill_count_total_.fetch_add(1, std::memory_order_relaxed);
+        request_prefill_tokens_total_.fetch_add(static_cast<uint64_t>(computed), std::memory_order_relaxed);
+    }
     std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
     std::atomic<uint64_t> gpu_idle_us_total_{0};
     std::atomic<uint64_t> gpu_overhead_us_total_{0};

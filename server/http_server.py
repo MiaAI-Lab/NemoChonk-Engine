@@ -762,6 +762,23 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# TYPE nemochonk_graph_capture_total counter",
         f"nemochonk_graph_capture_total{{{lbl}}} {graph_capture_count}",
     ])
+    # vLLM-named per-request prefill totals: dashboards divide computed tokens by
+    # seconds for the true prefill rate (prompt_tokens_total jumps at admission).
+    # Omitted for engines that do not report them, so readers keep their fallback.
+    if "request_prefill_count_total" in h:
+        count = _as_nonneg_int(h.get("request_prefill_count_total", 0))
+        seconds = _as_nonneg_int(h.get("request_prefill_us_total", 0)) / 1e6
+        tokens = _as_nonneg_int(h.get("request_prefill_tokens_total", 0))
+        for name, help_text, total in (
+            ("request_prefill_time_seconds", "Wall time of completed request prefills.", seconds),
+            ("request_prefill_kv_computed_tokens", "Prompt tokens computed (not cache-served) by completed prefills.", tokens),
+        ):
+            lines.extend([
+                f"# HELP vllm:{name} {help_text}",
+                f"# TYPE vllm:{name} summary",
+                f"vllm:{name}_sum{{{lbl}}} {total}",
+                f"vllm:{name}_count{{{lbl}}} {count}",
+            ])
     return "\n".join(lines) + "\n"
 
 

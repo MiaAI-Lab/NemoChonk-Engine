@@ -512,6 +512,9 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
                        << ",\"gpu_prefill_us_total\":" << m.gpu_prefill_us_total
+                       << ",\"request_prefill_us_total\":" << m.request_prefill_us_total
+                       << ",\"request_prefill_count_total\":" << m.request_prefill_count_total
+                       << ",\"request_prefill_tokens_total\":" << m.request_prefill_tokens_total
                        << ",\"gpu_decode_us_by_b\":[";
                     for (int i = 0; i < nc::GPU_DECODE_BUCKETS; ++i) {
                         if (i != 0) os << ',';
