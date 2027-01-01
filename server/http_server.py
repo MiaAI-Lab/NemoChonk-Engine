@@ -206,6 +206,59 @@ def _find_stop_sequence(text: str, stop_seqs: list[str]) -> tuple[str, str | Non
     return text[:earliest], matched
 
 
+class _StopWatch:
+    """Watches a reply's tokens for `stop` strings as they arrive, so a non-streamed request can end at the match
+    instead of when the engine finishes. The cut itself stays `_find_stop_sequence` on the finished text.
+
+    With `answer_only`, only the text `split_reply` makes the content counts: outside the first think block and
+    before the first call, with its leading whitespace dropped as `split_reply` strips it. Only the last
+    (longest string - 1) characters are kept between tokens, since no match can start earlier.
+    """
+
+    def __init__(self, tokenizer: TekkenTokenizer, stop_seqs: list[str], answer_only: bool = False,
+                 in_think: bool = False) -> None:
+        self.tokenizer = tokenizer
+        self.stop_seqs = stop_seqs
+        self.keep = max(len(s) for s in stop_seqs) - 1
+        self.think, self.end, self.calls = (
+            (tokenizer.special_id("[THINK]"), tokenizer.special_id("[/THINK]"), tokenizer.special_id("[TOOL_CALLS]"))
+            if answer_only else (None, None, None)
+        )
+        self.part = "think" if in_think else "content"
+        self.seen_think = in_think
+        self.pending: list[int] = []
+        self.tail = ""
+        self.started = not answer_only
+        self.matched = False
+
+    def feed(self, tok: int) -> bool:
+        """Take one more token. True once a stop string has turned up."""
+        if self.matched or self.part == "call":
+            return self.matched
+        if self.part == "think":
+            if tok == self.end:
+                self.part = "content"
+            return False
+        if tok == self.think and not self.seen_think:
+            self.part, self.seen_think = "think", True
+            return False
+        if tok == self.calls:
+            self.part = "call"
+            return False
+        self.pending.append(tok)
+        piece = self.tokenizer.decode_ids(self.pending, skip_special=True)
+        if "\ufffd" in piece and len(self.pending) < 4:
+            return False  # a UTF-8 character split across tokens
+        self.pending.clear()
+        if not self.started:
+            piece = piece.lstrip()
+            self.started = bool(piece)
+        text = self.tail + piece
+        self.matched = any(s in text for s in self.stop_seqs)
+        self.tail = text[len(text) - self.keep:] if self.keep else ""
+        return self.matched
+
+
 def _anthropic_to_openai_chat(body: dict[str, Any]) -> tuple[dict[str, Any], list[str], int, bool]:
     """Convert an Anthropic `/v1/messages` body into internal chat options.
 
@@ -798,6 +851,7 @@ def _generate(
     budget: int = 0,
     gone: Any = None,
     in_think: bool = False,
+    stopped: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """The engine's events for a chat request, with a thinking budget and an end for abandoned requests.
 
@@ -807,10 +861,14 @@ def _generate(
     engine sends no keepalives), and ends the request with a `gone` event once the client has left. Keepalives are
     passed on. The done event gains the reply's reasoning_tokens. `in_think` says the prompt ends inside an open
     think block (a continued reply). An engine error event raises EngineError.
+
+    `stopped`, when given, is asked with every token id, and once it answers true (a `stop` string matched) the
+    request ends the way `gone` ends it. The engine sends its counts only in its own done event, so the done event
+    that follows is made here: the tokens so far, the prompt's length and no cached tokens.
     """
     think_open, think_close = think_ids
     req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
-    reasoning = 0
+    reasoning = generated = 0
     asked = time.monotonic()
     events = client.stream_tokens(req, keepalive_s=5.0)
     try:
@@ -837,6 +895,13 @@ def _generate(
                     in_think = False
                 elif in_think:
                     reasoning += 1
+                generated += 1
+                yield ev
+                if stopped is not None and stopped(tok):
+                    yield {"done": True, "prompt_tokens": len(req["prompt_ids"]), "cached_tokens": 0,
+                           "generated_tokens": generated, "reasoning_tokens": reasoning}
+                    return
+                continue
             yield ev
     finally:
         events.close()
@@ -1237,7 +1302,7 @@ def make_handler(
                     req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
-                    req["stop_ids"].append(forced.start_id)
+                    req["stop_ids"] += forced.end_ids
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
@@ -1510,7 +1575,12 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
+                # A `stop` string in the answer ends the engine request there, so the slot frees at the match
+                watch = (_StopWatch(tokenizer, stop_seqs, answer_only=True, in_think=open_think)
+                         if stop_seqs and not forced else None)
+                stopped = watch.feed if watch is not None else None
+                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think,
+                                    stopped=stopped):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -1539,6 +1609,7 @@ def make_handler(
                     try:
                         tool_calls = [forced.parse(tokenizer, gen_ids)]
                         reasoning, content = None, None
+                        saw_eos = True  # parse found the call's end: EOS, a second call marker or [THINK]
                     except (ValueError, RecursionError):
                         # Return a plain text 200 response with no tool_calls so OpenAI SDK clients can retry formatting.
                         raw_ids = [t for t in gen_ids if t != tokenizer.eos_id]
@@ -1554,6 +1625,8 @@ def make_handler(
                         content, matched_stop = _find_stop_sequence(content, stop_seqs)
                         if matched_stop is not None:
                             saw_eos = True
+                    if watch is not None and watch.matched:
+                        saw_eos = True  # ended at a match that content's strip removed, such as a trailing "\n"
                     if one_call:
                         tool_calls = tool_calls[:1]
                 msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
@@ -1747,7 +1820,7 @@ def make_handler(
                     req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
-                    req["stop_ids"].append(forced.start_id)
+                    req["stop_ids"] += forced.end_ids
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 call_tok = tokenizer.special_id("[TOOL_CALLS]")
@@ -2530,6 +2603,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats = {}
                 last_token: int | None = None
+                watch = _StopWatch(tokenizer, stop_seqs) if stop_seqs else None
                 for ev in client.stream_tokens(req):
                     if "error" in ev:
                         self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
@@ -2538,6 +2612,8 @@ def make_handler(
                         last_token = int(ev["token"])
                         if last_token not in stop_ids:
                             gen_ids.append(last_token)
+                            if watch is not None and watch.feed(last_token):
+                                break  # leaving the loop closes the engine's socket, which ends the request
                     elif ev.get("done"):
                         stats = ev
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)

@@ -508,13 +508,13 @@ class TekkenTokenizer:
             raise ValueError("Forced tool_choice requires the official Tekken v15 tokenizer.")
         try:
             special = self._mc_tok.instruct_tokenizer.tokenizer.get_special_token
-            start, args = special("[TOOL_CALLS]"), special("[ARGS]")
+            start, args, think = special("[TOOL_CALLS]"), special("[ARGS]"), special("[THINK]")
         except (ValueError, KeyError, AttributeError) as exc:
             raise ValueError("Tokenizer lacks the required Tekken v15 tool markers.") from exc
         paths = {tuple(self.encode_text(name)): name for name in names}
         if len(paths) != len(names) or any(not 1 <= len(path) <= 64 for path in paths):
             raise ValueError("Function names must encode to distinct paths of 1 to 64 tokens.")
-        return ForcedTool(paths, start, args)
+        return ForcedTool(paths, start, args, think)
 
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
         """`(reasoning, content, tool_calls)` of a reply, split on token ids: only the control tokens mark reasoning
@@ -638,6 +638,13 @@ class ForcedTool:
     paths: dict[tuple[int, ...], str]
     start_id: int
     args_id: int
+    # The model sometimes opens reasoning right after the arguments, and the reply then runs on into it
+    think_id: int
+
+    @property
+    def end_ids(self) -> list[int]:
+        """The tokens besides EOS that end a call: a second call marker, or [THINK]. The server stops on them."""
+        return [self.start_id, self.think_id]
 
     def wire_ids(self) -> list[int]:
         """The engine IPC parser reads flat integer arrays. Separate paths with -1."""
@@ -651,15 +658,15 @@ class ForcedTool:
     def parse(self, tokenizer: TekkenTokenizer, tokens: list[int]) -> dict[str, Any]:
         """Validate the engine output before exposing any executable call."""
         # The engine emits the stop token. A done event alone can also mean
-        # the token limit was reached. A second tool marker ends the first call.
-        if len(tokens) < 5 or tokens[0] != self.start_id or tokens[-1] not in (tokenizer.eos_id, self.start_id):
+        # the token limit was reached. A second tool marker or [THINK] ends the call.
+        if len(tokens) < 5 or tokens[0] != self.start_id or tokens[-1] not in (tokenizer.eos_id, *self.end_ids):
             raise ValueError("Missing tool call boundary")
         sep = tokens.index(self.args_id)
         name = self.paths.get(tuple(tokens[1:sep]))
         if name is None:
             raise ValueError("Unexpected function")
         tokens = tokens[sep + 1:-1]
-        if self.start_id in tokens or self.args_id in tokens or tokenizer.eos_id in tokens:
+        if {tokenizer.eos_id, self.args_id, *self.end_ids} & set(tokens):
             raise ValueError("Unexpected control token in arguments")
         arguments = tokenizer.decode_ids(tokens, skip_special=True).strip()
         obj = json.loads(arguments, object_pairs_hook=_unique_arguments)

@@ -221,7 +221,7 @@ class ChatOptionsTest(unittest.TestCase):
                 req = self.engine.stream_tokens.call_args.args[0]
                 self.assertEqual(req["prompt_ids"], [42])
                 self.assertEqual(req["tool_header_ids"], [START, *b"calculator", ARGS])
-                self.assertEqual(req["stop_ids"], [EOS, START])
+                self.assertEqual(req["stop_ids"], [EOS, START, THINK])
                 response = json.loads(payload)
                 self.assertEqual(response["usage"]["completion_tokens"], len(pieces))
                 result, = response["choices"]
@@ -231,6 +231,20 @@ class ChatOptionsTest(unittest.TestCase):
                 self.assertRegex(call["id"], r"^[a-zA-Z0-9]{9}$")
                 self.assertNotEqual(call["id"], prior["id"])
                 self.assertEqual(call["function"], prior["function"])
+
+    def test_reasoning_after_the_arguments_ends_the_call(self):
+        # NemoChonk sometimes opens [THINK] right after a forced call's JSON. The reply then ran on into reasoning
+        # and the arguments failed as JSON, so [THINK] is a stop token for forced calls and ends the call
+        for choice in (NAMED, "required"):
+            with self.subTest(choice=choice):
+                pieces = (START, *b"lookup", ARGS, '{"city":"Lisbon"}', THINK)
+                status, _, payload = self.post(pieces, tools=TOOLS, tool_choice=choice)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.engine.stream_tokens.call_args.args[0]["stop_ids"], [EOS, START, THINK])
+                result, = json.loads(payload)["choices"]
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                call, = result["message"]["tool_calls"]
+                self.assertEqual(call["function"], {"name": "lookup", "arguments": '{"city":"Lisbon"}'})
 
     def test_multi_tool_required_allows_model_selection(self):
         args = '{"text":"[TOOL_CALLS] [ARGS] </s>"}'
