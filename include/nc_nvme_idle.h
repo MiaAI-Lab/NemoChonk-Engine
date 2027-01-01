@@ -43,6 +43,14 @@ inline bool run_on_rank(Cache& cache, const RankCommand& c, const StreamWriteCal
     }
     return false;
 }
+// A worker at the begin of a store: it takes over the page list of its entry only when the payload was read and the
+// identity and the metadata of the file match its own. Else the entry stays as it was, and the worker answers no.
+inline bool worker_takes_pages(bool payload_read, bool identity_matches, bool metadata_matches,
+                               std::vector<uint32_t>& of_entry, std::vector<uint32_t>&& sent) {
+    if (!payload_read || !identity_matches || !metadata_matches) return false;
+    of_entry = std::move(sent);
+    return true;
+}
 // Runs a command on all ranks and collects all answers. True only when every rank said yes; else `no` names the others.
 using AllRanks = std::function<bool(const RankCommand& command, std::string& no)>;
 

@@ -13969,10 +13969,11 @@ void NemoChonkEngine::nvme_worker_store(const TpCmdHeader& hdr, const std::vecto
             cmd.text = &text;
             nvme_storing_.meta = nvme_cache_->describe(text);
             nvme_storing_.target = hdr.b;
-            ok = nvme_identity_matches_config(nvme_storing_.meta, nvme_config_) &&
-                 nvme_metadata_compatible(nvme_storing_.meta, cmd.key);
-            // As for NVME_PREFIX_SAVE. Rank 0 cancels the storing before it changes the entry or frees a page of it.
-            global_prefixes_[hdr.b].pages = std::move(pages);
+            // As for NVME_PREFIX_SAVE, but only after the check passed. Rank 0 cancels the storing before it changes
+            // the entry or frees a page of it.
+            ok = nvme_prefix::worker_takes_pages(
+                ok, nvme_identity_matches_config(nvme_storing_.meta, nvme_config_),
+                nvme_metadata_compatible(nvme_storing_.meta, cmd.key), global_prefixes_[hdr.b].pages, std::move(pages));
         }
     } else {
         NvmeWireReader reader(payload.data(), payload.size());

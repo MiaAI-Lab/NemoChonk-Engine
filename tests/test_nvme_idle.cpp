@@ -852,6 +852,17 @@ void test_reply_while_its_state_is_stored() {
     CHECK(l.ops(RankOp::Abort) == 1 && l.files("") == 0);
 }
 
+// A worker takes over the page list of its entry at the begin of a store only after its check passed.
+void test_worker_takes_pages() {
+    const std::vector<uint32_t> before = {7, 8, 9}, sent = {1, 2};
+    for (int way = 0; way < 8; ++way) {
+        const bool payload_read = way & 1, identity_matches = way & 2, metadata_matches = way & 4;
+        std::vector<uint32_t> of_entry = before, pages = sent;
+        const bool taken = worker_takes_pages(payload_read, identity_matches, metadata_matches, of_entry, std::move(pages));
+        CHECK(taken == (way == 7) && of_entry == (taken ? sent : before));
+    }
+}
+
 void test_room() {
     const auto a = text(40000, 1), b = text(40000, 2), c = text(40000, 3), d = text(40000, 4);
     const auto store = [](Lane& l, int place, const std::vector<int32_t>& t, int at) {
@@ -956,6 +967,7 @@ int main() {
     test_reply_takes_over_for_a_branch();
     test_reply_state_of_a_prompt();
     test_reply_while_its_state_is_stored();
+    test_worker_takes_pages();
     test_room();
     test_without_direct_io();
     test_equal_stores();
