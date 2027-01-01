@@ -500,6 +500,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_DENSE_PREFILL_MX8` | `15` via `start.sh` on DGX Spark; engine default `0` | Track B dense prefill mask (bits: `1` FFN, `2` SMQA, `4` GDP `wo`, `8` GDP `wqkv_gate`); `0` = strict Track A |
 | `NC_MOE_PREFILL_QMMA` | `1` via `start.sh` on DGX Spark; engine default `0` | Track B QMMA.SF (`E4M3 × E2M1`) MoE prefill; `0` = BF16 TC |
 | `NC_DRAFT_TEMP_SCALE` | `0.92` | MTP draft sampling temperature scale (exact target distribution preserved; `0.80` reported +7–10% `C=1` decode on DGX Spark GB10 in #10) |
+| `NC_MTP_CATCHUP_NOBCAST` | `0` | Opt-in rank-local row reconstruction for batched TP MTP cache catch-up (`1` sends row metadata instead of token/hidden broadcasts; `0` keeps the legacy path) |
 | `NC_LONG_COPY` | `7` | Copied drafts per step after a 12-token match, with one decoding session (`0` = at most 3) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |

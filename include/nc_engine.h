@@ -230,7 +230,9 @@ public:
         const SpecLane* lanes,
         int num_lanes,
         int total_rows,
-        bool allow_graph = true);
+        bool allow_graph = true,
+        const int* host_token_ids = nullptr,
+        const int32_t* hidden_sources = nullptr);
 
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
