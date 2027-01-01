@@ -1324,6 +1324,9 @@ int launch_test_r6_gdp_scan_pipe_parity(cudaStream_t stream);
 int launch_test_r7_mx8_sb_254_parity(cudaStream_t stream);
 int launch_test_r7_w2_bn128_parity(cudaStream_t stream);
 
+// Test-only/opt-in production decide_d1/finalizer graph hook; not called by production paths.
+int launch_test_tp2_b78_multi(cudaStream_t stream);
+
 // Round 7 Wave 2 Policy A: control persisting L2 pinning during mixed serving (prefill + active decode)
 void set_moe_prefill_allow_persist_l2(bool allow);
 

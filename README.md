@@ -405,6 +405,20 @@ K5_ADAPTER=1 ./start-flash-fitq-tp2.sh
 
 To return to exact lossless `K=10`, simply launch normally without `K5_ADAPTER=1` (base weights are never modified).
 
+### Opt-In FITQ2 TP=2 B7/B8 Multi-Decode
+
+`NC_V7_MULTI_TP2_B78` defaults to `0`. This opt-in is scoped to **FITQ2 TP=2 B7/B8 only**; `NC_V7_MULTI_MAX_B` remains authoritative, and `scripts/tp4_cluster.sh` forwards both variables. Opted-in greedy waves fall back to legacy. A static K0 lane has zero draft tokens but still emits **ONE** target/verify row.
+
+The calibration values are unmeasured ArcFlash-derived starting points, **not NemoChonk measurements or throughput/bit-identity evidence**. Lazy graph capture can increase memory and must be measured. For the first memory-constrained hardware run, start conservatively with `NC_V7_MULTI_FIXED_K=1` and `NC_V7_MULTI_RCAP=16` (the effective minimum for active GPU lanes with `NC_V7_MULTI_FIXED_K=1` at B=8; all-static-K0 B=8 uses R=8), then measure memory; this does **not** claim that any required memory headroom is preserved.
+
+```bash
+NC_V7_MULTI_TP2_B78=1 NC_V7_MULTI_MAX_B=8 \
+NC_V7_MULTI_FIXED_K=1 NC_V7_MULTI_RCAP=16 \
+./start-flash-fitq-tp2.sh
+```
+
+`NC_V7_MULTI_TP2_B78=0` disables the new policy; `NC_V7_MULTI_MAX_B=6` restores the default cap and blocks B7/B8 admission.
+
 > **Verified balanced RAM on TP=4 lossless (`16` slots, `1M` ctx, `14,080` pages / `3.60M` shared KV tok):**
 > - Rank 0 (`spark1`): `98.34 GiB` GPU resident (`59.37 GiB` weights + `28.80 GiB` KV + `6.17 GiB` `198/198` `Bet 1A` BF16 shadows), `~11–13 GiB` `MemAvailable`
 > - Rank 1 (`spark2`): `101.53 GiB` GPU resident (`62.53 GiB` weights incl. Vision + `28.80 GiB` KV + `6.17 GiB` `198/198` shadows), `~11–12 GiB` `MemAvailable`

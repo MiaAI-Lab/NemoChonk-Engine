@@ -16942,6 +16942,7 @@ int main(int argc, char** argv) {
     bool only_66 = false;
     bool only_67 = false;
     bool only_68 = false;
+    bool only_tp2_b78_multi = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -16956,6 +16957,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-66") only_66 = true;
         if (std::string(argv[i]) == "--only-67") only_67 = true;
         if (std::string(argv[i]) == "--only-68") only_68 = true;
+        if (std::string(argv[i]) == "--only-tp2-b78-multi") only_tp2_b78_multi = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -16966,6 +16968,14 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     NC_CUDA_CHECK(cudaStreamCreate(&stream));
+    if (only_tp2_b78_multi) {
+        std::printf("NOTICE: Timings are absolute REDUCED captured-root/decide-finalizer cold-L2 hook measurements only; not end-to-end throughput or a legacy/new comparison; production and sustained measurements are separate/pending.\n");
+        const int failures = nc::launch_test_tp2_b78_multi(stream);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== TP2 B78 Multi Decode Summary: %s (%d failures) ===\n",
+                    failures == 0 ? "ALL PASSED" : "FAILED", failures);
+        return failures == 0 ? 0 : 1;
+    }
     cublasLtCreate(&lt);
     warmup_sparse_mqa_kernels();
 
