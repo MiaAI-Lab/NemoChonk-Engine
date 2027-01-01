@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
 #include "nc_weight_overlay.h"
+#include "nc_packed_chunks.h"
 
 #include <algorithm>
 #include <atomic>
@@ -605,6 +606,21 @@ void* alloc_gpu(ModelWeights& w, size_t bytes) {
     return ptr;
 }
 
+// Copy rows from the mapped checkpoint to `dst` on the device, packed without gaps. The driver never reads the mapping
+// itself: such copies are the suspected cause of very slow loads on GB10. Queued on `stream` behind earlier work and
+// finished on return, because the host buffer is used again.
+void upload_mapped_rows(void* dst, const uint8_t* src, size_t row_bytes, size_t rows, size_t stride, cudaStream_t stream) {
+    constexpr size_t MAX_CHUNK = size_t{64} << 20;
+    for_each_packed_chunk(src, row_bytes, rows, stride, MAX_CHUNK, [&](size_t off, const uint8_t* data, size_t bytes) {
+        NC_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, data, bytes, cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    });
+}
+
+void upload_mapped(void* dst, const uint8_t* src, size_t bytes, cudaStream_t stream) {
+    upload_mapped_rows(dst, src, bytes, 1, bytes, stream);
+}
+
 template <typename T>
 T* upload_tensor(const SafetensorsArchive& arc, ModelWeights& w, const std::string& name, cudaStream_t stream) {
     const TensorView* tv = arc.find(name);
@@ -613,7 +629,7 @@ T* upload_tensor(const SafetensorsArchive& arc, ModelWeights& w, const std::stri
         return nullptr;
     }
     void* dst = alloc_gpu(w, tv->data_size);
-    NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv), tv->data_size, cudaMemcpyHostToDevice, stream));
+    upload_mapped(dst, arc.ptr(*tv), tv->data_size, stream);
     return static_cast<T*>(dst);
 }
 
@@ -633,7 +649,7 @@ T* upload_tensor_slice(const SafetensorsArchive& arc, ModelWeights& w, const std
         return nullptr;
     }
     void* dst = alloc_gpu(w, bytes);
-    NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv) + byte_off, bytes, cudaMemcpyHostToDevice, stream));
+    upload_mapped(dst, arc.ptr(*tv) + byte_off, bytes, stream);
     return static_cast<T*>(dst);
 }
 
@@ -808,10 +824,8 @@ bool load_fitq2_pieces(
         }
         const size_t si_bytes = static_cast<size_t>(K / 32) * sizeof(uint32_t);
         out.fitq_sign_in = static_cast<uint32_t*>(alloc_gpu(w, si_bytes));
-        NC_CUDA_CHECK(cudaMemcpyAsync(
-            out.fitq_sign_in,
-            reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32),
-            si_bytes, cudaMemcpyHostToDevice, stream));
+        upload_mapped(out.fitq_sign_in, arc.ptr(*tv_si) + static_cast<size_t>(col_start_common / 32) * sizeof(uint32_t),
+                      si_bytes, stream);
 
         const size_t q_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
         uint8_t* tmp_u8 = nullptr;
@@ -959,10 +973,8 @@ bool load_fitq2_pieces(
     }
     const size_t si_bytes = static_cast<size_t>(K / 32) * sizeof(uint32_t);
     out.fitq_sign_in = static_cast<uint32_t*>(alloc_gpu(w, si_bytes));
-    NC_CUDA_CHECK(cudaMemcpyAsync(
-        out.fitq_sign_in,
-        reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32),
-        si_bytes, cudaMemcpyHostToDevice, stream));
+    upload_mapped(out.fitq_sign_in, arc.ptr(*tv_si) + static_cast<size_t>(col_start_common / 32) * sizeof(uint32_t),
+                  si_bytes, stream);
 
     // Upload streams, s_row, and optional out_signs
     const size_t st_bytes = total_stream_words * sizeof(uint32_t);
@@ -1056,19 +1068,8 @@ bool load_linear_pieces(
 
         const uint8_t* src = arc.ptr(*tv) +
             (static_cast<size_t>(r0) * full_cols + static_cast<size_t>(c0)) * sizeof(__nv_bfloat16);
-        if (c0 == 0 && nc == full_cols) {
-            NC_CUDA_CHECK(cudaMemcpyAsync(
-                bf16_dst + row_off * K, src,
-                static_cast<size_t>(nr) * K * sizeof(__nv_bfloat16),
-                cudaMemcpyHostToDevice, stream));
-        } else {
-            NC_CUDA_CHECK(cudaMemcpy2DAsync(
-                bf16_dst + row_off * K, static_cast<size_t>(K) * sizeof(__nv_bfloat16),
-                src, static_cast<size_t>(full_cols) * sizeof(__nv_bfloat16),
-                static_cast<size_t>(K) * sizeof(__nv_bfloat16),
-                static_cast<size_t>(nr),
-                cudaMemcpyHostToDevice, stream));
-        }
+        upload_mapped_rows(bf16_dst + row_off * K, src, static_cast<size_t>(K) * sizeof(__nv_bfloat16),
+                           static_cast<size_t>(nr), static_cast<size_t>(full_cols) * sizeof(__nv_bfloat16), stream);
 
         if (has_ckpt_scales) {
             const TensorView* sv = arc.find(pc.scale_name);
@@ -1076,19 +1077,8 @@ bool load_linear_pieces(
             int local_bk = K / 32;
             const uint8_t* ssrc = arc.ptr(*sv) +
                 (static_cast<size_t>(r0) * full_bk + static_cast<size_t>(c0 / 32)) * sizeof(float);
-            if (c0 == 0 && local_bk == full_bk) {
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    staging_qscale + row_off * local_bk, ssrc,
-                    static_cast<size_t>(nr) * local_bk * sizeof(float),
-                    cudaMemcpyHostToDevice, stream));
-            } else {
-                NC_CUDA_CHECK(cudaMemcpy2DAsync(
-                    staging_qscale + row_off * local_bk, static_cast<size_t>(local_bk) * sizeof(float),
-                    ssrc, static_cast<size_t>(full_bk) * sizeof(float),
-                    static_cast<size_t>(local_bk) * sizeof(float),
-                    static_cast<size_t>(nr),
-                    cudaMemcpyHostToDevice, stream));
-            }
+            upload_mapped_rows(staging_qscale + row_off * local_bk, ssrc, static_cast<size_t>(local_bk) * sizeof(float),
+                               static_cast<size_t>(nr), static_cast<size_t>(full_bk) * sizeof(float), stream);
         }
         row_off += static_cast<size_t>(nr);
     }
@@ -1370,9 +1360,9 @@ bool load_sparse_mqa_fitq2(
         smqa.idx_wk_wproj.data  = alloc_gpu(w, static_cast<size_t>(dsa_kw_dim) * D * sizeof(uint16_t));
         NC_CUDA_CHECK(cudaMemcpyAsync(smqa.idx_wk_wproj.data, h_wk.data(),
                                       static_cast<size_t>(wk_rows) * D * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint16_t*>(smqa.idx_wk_wproj.data) + static_cast<size_t>(wk_rows) * D,
-                                      arc.ptr(*tv_wp),
-                                      static_cast<size_t>(wp_rows) * D * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        upload_mapped(static_cast<uint16_t*>(smqa.idx_wk_wproj.data) + static_cast<size_t>(wk_rows) * D,
+                      arc.ptr(*tv_wp),
+                      static_cast<size_t>(wp_rows) * D * sizeof(uint16_t), stream);
     } else {
         std::fprintf(stderr, "[loader/fitq2] Missing %s.attention.indexer.wk.weight\n", pfx.c_str());
         return false;
@@ -1644,8 +1634,8 @@ bool load_moe_layer_fitq2(
             NC_CUDA_CHECK(cudaMalloc(&d_tmp_bf16, static_cast<size_t>(H_pad) * L * sizeof(__nv_bfloat16)));
             NC_CUDA_CHECK(cudaMalloc(&d_tmp_w2q,  static_cast<size_t>(L) * (H_pad / 2)));
             NC_CUDA_CHECK(cudaMalloc(&d_tmp_w2s,  static_cast<size_t>(L) * (H_pad / 32)));
-            NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_w1si, arc.ptr(*tv_w1si),
-                                          static_cast<size_t>(L / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+            upload_mapped(d_tmp_w1si, arc.ptr(*tv_w1si),
+                          static_cast<size_t>(L / 32) * sizeof(uint32_t), stream);
 
             std::vector<uint32_t> h_st(max_st_words);
             std::vector<float>    h_sr(static_cast<size_t>(std::max(H_pad, L)));
@@ -1668,8 +1658,8 @@ bool load_moe_layer_fitq2(
                 for (int r = 0; r < p.h_local; ++r) h_sr[r] = p.w1_sr[p.h_start + r] * p.w1_unit;
                 NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_st, h_st.data(), w1_words_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
                 NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_sr, h_sr.data(), static_cast<size_t>(p.h_local) * sizeof(float), cudaMemcpyHostToDevice, stream));
-                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_so, p.w1_so + (p.h_start / 32),
-                                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                upload_mapped(d_tmp_so, reinterpret_cast<const uint8_t*>(p.w1_so + (p.h_start / 32)),
+                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), stream);
                 launch_fitq_fq6_double_wht_to_bf16(
                     d_tmp_st, d_tmp_sr, d_tmp_w1si, d_tmp_so,
                     d_tmp_f32, d_tmp_bf16, p.h_local, L, H_pad, L, stream);
@@ -1692,9 +1682,9 @@ bool load_moe_layer_fitq2(
                 for (int r = 0; r < L; ++r) h_sr[r] = p.w2_sr[r] * p.w2_unit;
                 NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_st,  h_st.data(), w2_words_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
                 NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_sr,  h_sr.data(), static_cast<size_t>(L) * sizeof(float), cudaMemcpyHostToDevice, stream));
-                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_si2, p.w2_si + (p.h_start / 32),
-                                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_so,  p.w2_so, W2_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                upload_mapped(d_tmp_si2, reinterpret_cast<const uint8_t*>(p.w2_si + (p.h_start / 32)),
+                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), stream);
+                upload_mapped(d_tmp_so,  reinterpret_cast<const uint8_t*>(p.w2_so), W2_SO_WORDS * sizeof(uint32_t), stream);
                 launch_fitq_fq6_double_wht_to_bf16(
                     d_tmp_st, d_tmp_sr, d_tmp_si2, d_tmp_so,
                     d_tmp_f32, d_tmp_bf16, L, p.h_local, L, H_pad, stream);
@@ -2573,9 +2563,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             int nr = std::min(MAX_STAGING_ROWS, vocab_local - r0);
             int global_r0 = vocab_row0 + r0;
             size_t chunk_bytes = static_cast<size_t>(nr) * D * sizeof(__nv_bfloat16);
-            NC_CUDA_CHECK(cudaMemcpyAsync(
-                staging_bf16, src_base + static_cast<size_t>(global_r0) * D * 2,
-                chunk_bytes, cudaMemcpyHostToDevice, stream));
+            upload_mapped(staging_bf16, src_base + static_cast<size_t>(global_r0) * D * 2, chunk_bytes, stream);
             if (rt.lm_head_quant == WeightQuantMode::BF16) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<__nv_bfloat16*>(w.lm_head.data) + static_cast<size_t>(r0) * D,
@@ -2765,18 +2753,18 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             const TensorView* kc = arc.find(mpfx + ".attention.k_conv1d.weight");
             const TensorView* vc = arc.find(mpfx + ".attention.v_conv1d.weight");
             if (!qc || !kc || !vc) { cleanup_staging(); return false; }
-            NC_CUDA_CHECK(cudaMemcpyAsync(
+            upload_mapped(
                 blk.gdp.conv_weight,
                 arc.ptr(*qc) + static_cast<size_t>(rank) * gdp_q_loc * 4 * sizeof(__nv_bfloat16),
-                static_cast<size_t>(gdp_q_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-            NC_CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<size_t>(gdp_q_loc) * 4 * sizeof(__nv_bfloat16), stream);
+            upload_mapped(
                 blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc) * 4,
                 arc.ptr(*kc) + static_cast<size_t>(rank) * gdp_k_loc * 4 * sizeof(__nv_bfloat16),
-                static_cast<size_t>(gdp_k_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-            NC_CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<size_t>(gdp_k_loc) * 4 * sizeof(__nv_bfloat16), stream);
+            upload_mapped(
                 blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc + gdp_k_loc) * 4,
                 arc.ptr(*vc) + static_cast<size_t>(rank) * gdp_v_loc * 4 * sizeof(__nv_bfloat16),
-                static_cast<size_t>(gdp_v_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+                static_cast<size_t>(gdp_v_loc) * 4 * sizeof(__nv_bfloat16), stream);
 
             blk.gdp.A_log   = upload_tensor_slice<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.A_log",
                                                                  static_cast<size_t>(rank) * gdp_h_loc, gdp_h_loc, stream);
@@ -3092,9 +3080,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                 const int D_loc    = D / tp;
 
                 // Overwrite routed_norm [L] BF16 in-place (replicated on all ranks, 0 ms serve overhead!)
-                NC_CUDA_CHECK(cudaMemcpyAsync(
-                    blk.moe.routed_norm, ad_arc.ptr(*tv_rn),
-                    static_cast<size_t>(L) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+                upload_mapped(blk.moe.routed_norm, ad_arc.ptr(*tv_rn),
+                              static_cast<size_t>(L) * sizeof(__nv_bfloat16), stream);
 
                 auto& ad = blk.moe.adapter;
                 bool ok = true;

@@ -71,6 +71,8 @@ PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
+HOST_TESTS += $(BUILD_DIR)/test_packed_chunks
+
 all: $(ALL_BINS)
 
 $(BUILD_DIR):
