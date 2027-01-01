@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hmac
+import io
 import json
 import os
 import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -861,6 +863,50 @@ def _sse_error(message: str) -> bytes:
     return f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
+def _peer_silent(sock: socket.socket, limit_ms: int = 45000) -> bool:
+    """Whether the peer has vanished: at least two resends or window probes in a row went unanswered and nothing has been
+    acknowledged for `limit_ms`. A client that is alive but not reading still acknowledges window probes, so it is kept
+    (TCP_USER_TIMEOUT would drop it). Linux only; elsewhere, or if the state cannot be read, False."""
+    if not hasattr(socket, "TCP_INFO"):
+        return False
+    try:
+        info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 60)
+    except OSError:
+        return False
+    if len(info) < 60:
+        return False
+    retransmits, probes = info[2], info[3]                 # tcpi_retransmits, tcpi_probes: unanswered in a row
+    last_ack_recv = struct.unpack_from("=I", info, 56)[0]  # tcpi_last_ack_recv, in ms
+    return max(retransmits, probes) >= 2 and last_ack_recv >= limit_ms
+
+
+class _ClientWriter(io.BufferedIOBase):
+    """The handler's wfile. A plain sendall() blocks once the socket's send buffer is full, about ten seconds after a client
+    vanished in the middle of a stream. This one asks every second while it waits, and fails if the peer is gone."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+
+    def writable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def write(self, data: Any) -> int:
+        with memoryview(data) as raw, raw.cast("B") as view:
+            sent = 0
+            while sent < len(view):
+                try:
+                    sent += self._sock.send(view[sent:], socket.MSG_DONTWAIT)
+                except BlockingIOError:
+                    poller = select.poll()
+                    poller.register(self._sock, select.POLLOUT)
+                    if not poller.poll(1000) and _peer_silent(self._sock):
+                        raise BrokenPipeError("the client vanished without closing its connection") from None
+            return sent
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
@@ -871,6 +917,20 @@ def make_handler(
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
+
+        def setup(self) -> None:
+            # A client behind a dropped VPN or on a dead host never closes its connection. While nothing is being sent to
+            # it (a non-streaming reply), keepalive probes end the connection after about 45 s without an answer.
+            super().setup()
+            if isinstance(self.connection, socket.socket):
+                self.wfile = _ClientWriter(self.connection)
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                for name, val in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+                    if hasattr(socket, name):
+                        self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), val)
+            except OSError:
+                pass
 
         def handle_one_request(self) -> None:
             try:
@@ -884,10 +944,15 @@ def make_handler(
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key")
 
         def _client_gone(self) -> bool:
-            """Whether the client closed its connection: readable with nothing to read."""
+            """Whether the client closed its connection (readable with nothing to read) or vanished without closing it."""
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0)
-                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+                if readable and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                    return True
+                if _peer_silent(self.connection):
+                    self.close_connection = True  # nobody will send a next request on it
+                    return True
+                return False
             except OSError:
                 return True
 
