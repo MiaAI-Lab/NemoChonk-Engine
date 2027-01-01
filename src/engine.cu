@@ -11526,8 +11526,8 @@ void NemoChonkEngine::instantiate_nano_trunk_graph(
         if (ge == cudaSuccess) {
             cudaError_t ne = cudaFuncGetName(&nm, p.func);
             if (ne == cudaSuccess && nm != nullptr) {
-                is_w1 = (std::strstr(nm, "moe_w1_n768_k_cutlass") != nullptr ||
-                         std::strstr(nm, "moe_w1_n768_2np_k_cutlass") != nullptr);
+                is_w1 = (std::strstr(nm, "moe_w1_n768_k") != nullptr ||
+                         std::strstr(nm, "moe_w1_n768_2np_k") != nullptr);
                 is_w2 = (std::strstr(nm, "moe_w2_kmajor_sparse_dedup") != nullptr ||
                          std::strstr(nm, "moe_w2_kmajor_sparse_t1") != nullptr);
                 if (moe_chain_hi != 0 && !is_w1 && !is_w2) {

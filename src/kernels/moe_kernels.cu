@@ -1269,7 +1269,7 @@ __device__ __forceinline__ void dot_w4_nano768_pair(
 // Round 6: Nano-768 2-neurons-per-warp W1 (64 regs, 0 spills, 6,208 B SMEM -> 4 CTAs/SM, 0 extra VRAM!).
 // Halves s_x loads, loop/barrier overhead, and grid.x vs 1-neuron/warp while preserving 0 bit_diffs!
 template <int NPW = 2, int MIN_BLK = 4, bool PAIR_ROW = true, bool PREF_L2 = true>
-__global__ void __launch_bounds__(256, MIN_BLK) moe_w1_n768_2np_k_cutlass(
+__global__ void __launch_bounds__(256, MIN_BLK) moe_w1_n768_2np_k(
     const __nv_bfloat16* __restrict__ x_latent,
     const int32_t* __restrict__ d_num_uniq,
     const int32_t* __restrict__ uniq_ids,
@@ -1415,7 +1415,7 @@ __global__ void __launch_bounds__(256, MIN_BLK) moe_w1_n768_2np_k_cutlass(
 // Round 4 adds optional look-ahead prefetch.global.L2 (Opus #1) and paired-row FP4 decode (Astra #1)
 // with 0 register spills (40 regs, 6 CTAs/SM) and 0 bit differences.
 template <int M_CHUNK = 4, bool SWZ = false, bool HAS_MASK = true, int H_CONST = 4096, bool USE_SC2 = false, bool BOUNDED = false, bool PREF_L2 = false, bool PAIR_ROW = false>
-__global__ void __launch_bounds__(256, 6) moe_w1_n768_k_cutlass(
+__global__ void __launch_bounds__(256, 6) moe_w1_n768_k(
     const __nv_bfloat16* __restrict__ x_latent,   // [T, 768]
     const int32_t* __restrict__ d_num_uniq,       // [1]
     const int32_t* __restrict__ uniq_ids,         // [<= total_slots]
@@ -7633,7 +7633,7 @@ int launch_test_r6_w1_2np_parity(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMalloc(&dc, U * 4)); NC_CUDA_CHECK(cudaMemcpy(dc, hcnts.data(), U * 4, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMalloc(&dg, off * 4)); NC_CUDA_CHECK(cudaMemcpy(dg, hgt.data(), off * 4, cudaMemcpyHostToDevice));
 
-    moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, true, true><<<dim3(512, 16), 256, 0, stream>>>(
+    moe_w1_n768_k<4, false, true, 4096, true, true, true, true><<<dim3(512, 16), 256, 0, stream>>>(
         dx, dnu, di, dof, dc, dg, dw, ds, do0, 16.0f, 1.0f / 16.0f, dm0, ds2);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     std::vector<uint16_t> r0(size_t(off) * H), r1(size_t(off) * H);
@@ -7645,7 +7645,7 @@ int launch_test_r6_w1_2np_parity(cudaStream_t stream) {
     for (int gy : {4, 8, 16, 24, 32}) {
         NC_CUDA_CHECK(cudaMemsetAsync(do1, 0, r1.size() * 2, stream));
         NC_CUDA_CHECK(cudaMemsetAsync(dm1, 0, m1.size(), stream));
-        moe_w1_n768_2np_k_cutlass<2, 4, true, true><<<dim3(256, gy), 256, 0, stream>>>(
+        moe_w1_n768_2np_k<2, 4, true, true><<<dim3(256, gy), 256, 0, stream>>>(
             dx, dnu, di, dof, dc, dg, dw, do1, 16.0f, 1.0f / 16.0f, dm1, ds2);
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
         NC_CUDA_CHECK(cudaMemcpy(r1.data(), do1, r1.size() * 2, cudaMemcpyDeviceToHost));
@@ -7789,7 +7789,7 @@ int launch_test_r4_w1_pair_pref_parity(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMemcpy(dof, h_offs, U * 4, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMemcpy(dc, h_cnts, U * 4, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMemcpy(dg, h_gtok.data(), h_gtok.size() * 4, cudaMemcpyHostToDevice));
-    moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, false, false><<<dim3(512, 16), 256, 0, stream>>>(
+    moe_w1_n768_k<4, false, true, 4096, true, true, false, false><<<dim3(512, 16), 256, 0, stream>>>(
         dx, dnu, di, dof, dc, dg, dw, ds, do_ref, 16.0f, 1.0f / 16.0f, dm_ref, ds2);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     std::vector<uint16_t> ho_ref(size_t(off) * H), ho_got(size_t(off) * H);
@@ -7801,9 +7801,9 @@ int launch_test_r4_w1_pair_pref_parity(cudaStream_t stream) {
         for (int mode = 1; mode <= 3; ++mode) {
             NC_CUDA_CHECK(cudaMemsetAsync(do_got, 0, ho_got.size() * 2, stream));
             NC_CUDA_CHECK(cudaMemsetAsync(dm_got, 0, hm_got.size(), stream));
-            if (mode == 1)      moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, true,  true ><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
-            else if (mode == 2) moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, true,  false><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
-            else                moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, false, true ><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
+            if (mode == 1)      moe_w1_n768_k<4, false, true, 4096, true, true, true,  true ><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
+            else if (mode == 2) moe_w1_n768_k<4, false, true, 4096, true, true, true,  false><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
+            else                moe_w1_n768_k<4, false, true, 4096, true, true, false, true ><<<dim3(512, gy), 256, 0, stream>>>(dx, dnu, di, dof, dc, dg, dw, ds, do_got, 16.0f, 1.0f / 16.0f, dm_got, ds2);
             NC_CUDA_CHECK(cudaStreamSynchronize(stream));
             NC_CUDA_CHECK(cudaMemcpy(ho_got.data(), do_got, ho_got.size() * 2, cudaMemcpyDeviceToHost));
             NC_CUDA_CHECK(cudaMemcpy(hm_got.data(), dm_got, hm_got.size(), cudaMemcpyDeviceToHost));
@@ -7933,7 +7933,7 @@ int launch_test_r3_w1_sc2_parity(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMalloc(&dtok, htok.size() * 4)); NC_CUDA_CHECK(cudaMemcpy(dtok, htok.data(), htok.size() * 4, cudaMemcpyHostToDevice));
     NC_CUDA_CHECK(cudaMalloc(&do0, size_t(tot) * H * 2)); NC_CUDA_CHECK(cudaMalloc(&do1, size_t(tot) * H * 2));
     NC_CUDA_CHECK(cudaMalloc(&dm0, size_t(tot) * (H >> 3))); NC_CUDA_CHECK(cudaMalloc(&dm1, size_t(tot) * (H >> 3)));
-    moe_w1_n768_k_cutlass<4, false, true, 4096, false, false><<<dim3(512, E), 256, 0, stream>>>(
+    moe_w1_n768_k<4, false, true, 4096, false, false><<<dim3(512, E), 256, 0, stream>>>(
         dx, dnu, dids, doffs, dcnts, dtok, dw, ds, do0, 16.0f, 1.0f / 16.0f, dm0, nullptr);
     int diffs = 0;
     std::vector<uint16_t> h0(size_t(tot) * H), h1(size_t(tot) * H);
@@ -7945,10 +7945,10 @@ int launch_test_r3_w1_sc2_parity(cudaStream_t stream) {
         NC_CUDA_CHECK(cudaMemsetAsync(do1, 0, size_t(tot) * H * 2, stream));
         NC_CUDA_CHECK(cudaMemsetAsync(dm1, 0, size_t(tot) * (H >> 3), stream));
         if (gy == E) {
-            moe_w1_n768_k_cutlass<4, false, true, 4096, true, false><<<dim3(512, gy), 256, 0, stream>>>(
+            moe_w1_n768_k<4, false, true, 4096, true, false><<<dim3(512, gy), 256, 0, stream>>>(
                 dx, dnu, dids, doffs, dcnts, dtok, dw, ds, do1, 16.0f, 1.0f / 16.0f, dm1, ds2);
         } else {
-            moe_w1_n768_k_cutlass<4, false, true, 4096, true, true><<<dim3(512, gy), 256, 0, stream>>>(
+            moe_w1_n768_k<4, false, true, 4096, true, true><<<dim3(512, gy), 256, 0, stream>>>(
                 dx, dnu, dids, doffs, dcnts, dtok, dw, ds, do1, 16.0f, 1.0f / 16.0f, dm1, ds2);
         }
         NC_CUDA_CHECK(cudaMemcpyAsync(h1.data(), do1, h1.size() * 2, cudaMemcpyDeviceToHost, stream));
@@ -8182,62 +8182,62 @@ void launch_moe_mxfp4_latent(
                 // also run 2np (halves CTAs: 5,120 vs 10,240 at T=2, -0.413 ms/28L, -0.256 ms/28L at T=1, 0 bit_diffs!).
                 if (sc2_on && pp_mode == 1 && get_w1_npw() == 2) {
                     if (bounded_on) {
-                        moe_w1_n768_2np_k_cutlass<2, 4, true, true><<<dim3(4096 >> 4, gy), 256, 0, stream>>>(
+                        moe_w1_n768_2np_k<2, 4, true, true><<<dim3(4096 >> 4, gy), 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     } else {
-                        moe_w1_n768_2np_k_cutlass<2, 4, true, false><<<dim3(4096 >> 4, total_slots), 256, 0, stream>>>(
+                        moe_w1_n768_2np_k<2, 4, true, false><<<dim3(4096 >> 4, total_slots), 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     }
                 } else if (sc2_on && bounded_on) {
                     if (pp_mode == 1) {
-                        moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, true, true><<<grid_w1, 256, 0, stream>>>(
+                        moe_w1_n768_k<4, false, true, 4096, true, true, true, true><<<grid_w1, 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     } else if (pp_mode == 2) {
-                        moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, true, false><<<grid_w1, 256, 0, stream>>>(
+                        moe_w1_n768_k<4, false, true, 4096, true, true, true, false><<<grid_w1, 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     } else if (pp_mode == 3) {
-                        moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, false, true><<<grid_w1, 256, 0, stream>>>(
+                        moe_w1_n768_k<4, false, true, 4096, true, true, false, true><<<grid_w1, 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     } else {
-                        moe_w1_n768_k_cutlass<4, false, true, 4096, true, true, false, false><<<grid_w1, 256, 0, stream>>>(
+                        moe_w1_n768_k<4, false, true, 4096, true, true, false, false><<<grid_w1, 256, 0, stream>>>(
                             x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                             gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                             clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                     }
                 } else if (sc2_on) {
-                    moe_w1_n768_k_cutlass<4, false, true, 4096, true, false><<<grid_w1, 256, 0, stream>>>(
+                    moe_w1_n768_k<4, false, true, 4096, true, false><<<grid_w1, 256, 0, stream>>>(
                         x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                         gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                         clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
                 } else if (bounded_on) {
-                    moe_w1_n768_k_cutlass<4, false, true, 4096, false, true><<<grid_w1, 256, 0, stream>>>(
+                    moe_w1_n768_k<4, false, true, 4096, false, true><<<grid_w1, 256, 0, stream>>>(
                         x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                         gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                         clamp_scale, 1.0f / clamp_scale, act_mask_u8, nullptr);
                 } else {
-                    moe_w1_n768_k_cutlass<4, false, true, 4096, false, false><<<grid_w1, 256, 0, stream>>>(
+                    moe_w1_n768_k<4, false, true, 4096, false, false><<<grid_w1, 256, 0, stream>>>(
                         x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                         gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                         clamp_scale, 1.0f / clamp_scale, act_mask_u8, nullptr);
                 }
             } else {
                 if (sc2_on) {
-                    moe_w1_n768_k_cutlass<4, false, false, 4096, true, false><<<dim3(4096 >> 3, total_slots), 256, 0, stream>>>(
+                    moe_w1_n768_k<4, false, false, 4096, true, false><<<dim3(4096 >> 3, total_slots), 256, 0, stream>>>(
                         x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                         gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                         clamp_scale, 1.0f / clamp_scale, nullptr, experts.w1_sc2_u64);
                 } else {
-                    moe_w1_n768_k_cutlass<4, false, false, 4096, false, false><<<dim3(4096 >> 3, total_slots), 256, 0, stream>>>(
+                    moe_w1_n768_k<4, false, false, 4096, false, false><<<dim3(4096 >> 3, total_slots), 256, 0, stream>>>(
                         x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                         gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                         clamp_scale, 1.0f / clamp_scale, nullptr, nullptr);
@@ -9629,9 +9629,9 @@ int launch_test_r8_w1_2np_parity(cudaStream_t stream) {
         NC_CUDA_CHECK(cudaMemcpy(doffs, offs.data(), nu * 4, cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(dcnts, cnts.data(), nu * 4, cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(dgt, gt.data(), slots * 4, cudaMemcpyHostToDevice));
-        moe_w1_n768_k_cutlass<4, false, true, 4096, true, false><<<dim3(4096 >> 3, slots), 256, 0, stream>>>(
+        moe_w1_n768_k<4, false, true, 4096, true, false><<<dim3(4096 >> 3, slots), 256, 0, stream>>>(
             dx, dnu, dids, doffs, dcnts, dgt, dw, ds, do0, 16.0f, 1.0f / 16.0f, dm0, ds2);
-        moe_w1_n768_2np_k_cutlass<2, 4, true, false><<<dim3(4096 >> 4, slots), 256, 0, stream>>>(
+        moe_w1_n768_2np_k<2, 4, true, false><<<dim3(4096 >> 4, slots), 256, 0, stream>>>(
             dx, dnu, dids, doffs, dcnts, dgt, dw, do1, 16.0f, 1.0f / 16.0f, dm1, ds2);
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
         std::vector<uint16_t> o0(size_t(slots) * H), o1(size_t(slots) * H);
