@@ -391,6 +391,17 @@ void test_buffers() {
     }
 }
 
+void test_buffers_without_unpin() {
+    TempDir d; Config c = config(d.path);
+    int pins = 0;
+    {
+        Cache cache(c);
+        CHECK(cache.startup());
+        CHECK(cache.prepare_buffers([&](void*, size_t) { ++pins; return true; }, std::function<void(void*)>{}));
+        CHECK(pins == 2);
+    } // The cache is destroyed with pinned buffers and nothing to call.
+}
+
 void test_crc32() {
     std::vector<uint8_t> data(70000);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i + (i >> 7));
@@ -426,5 +437,6 @@ int main() {
     test_multi_evict_and_large_multichunk();
     test_partial_ram_hit_upgrade_policy();
     test_buffers();
+    test_buffers_without_unpin();
     std::puts("nvme_prefix: all tests passed");
 }

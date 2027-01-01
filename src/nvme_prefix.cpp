@@ -411,7 +411,7 @@ struct Cache::Impl {
     explicit Impl(Config c) : cfg(std::move(c)) {}
     ~Impl() {
         for (size_t i = 0; i < bounce.size(); ++i) {
-            if (pinned[i]) unpin(bounce[i]);
+            if (pinned[i] && unpin) unpin(bounce[i]);
             free(bounce[i]);
         }
     }
