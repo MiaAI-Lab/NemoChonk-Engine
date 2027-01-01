@@ -6,8 +6,10 @@
 #include "nc_types.h"
 #include "nc_vision.h"
 #include "nc_weights.h"
+#include "nc_draft_policy.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -16930,6 +16932,299 @@ static void test_round34_wave3_kernels(cublasLtHandle_t lt, cudaStream_t stream)
     }
 }
 
+// Copy-match selection and cooldown transitions are host-only; no GPU kernel executes them.
+// The closest GPU parity hook is exact block verification with legacy versus unified proposal q.
+// Each lane owns two logit rows with different targets: the even (draft) row uses row0 and the
+// odd (bonus) row uses row1. Marginals are stratified per row: the first emitted token is checked
+// against row0's target, and the bonus token emitted on full acceptance is checked against row1's.
+// Its cold-L2 ABBA timing covers only the verifier, not the host matcher or end-to-end tokens/s.
+void test_copy_draft_and_temp_policy(cudaStream_t stream) {
+    std::printf("\n--- Suite 73: Copy/proposal policy GPU parity (host matcher not applicable) ---\n");
+    constexpr int V = 8;
+    constexpr int K = 1;
+    constexpr int B = 32;
+    constexpr int R = B * (K + 1);
+    constexpr int Support = 6;
+    constexpr int Batches = 1000;
+    constexpr float TargetT = 1.0f;
+    constexpr float TargetMinP = 0.005f;
+    const std::array<float, V> row0 = {
+        3.0f, 1.9f, 1.1f, 0.4f, -0.3f, -2.2f, -2.25f, -5.8f
+    };
+    const std::array<float, V> row1 = {
+        0.7f, -0.2f, 0.3f, 1.1f, 0.5f, 0.9f, 1.9f, -1.5f
+    };
+    std::vector<float> h_lgt(R * V);
+    for (int b = 0; b < B; ++b) {
+        std::copy(row0.begin(), row0.end(), h_lgt.begin() + (b * 2) * V);
+        std::copy(row1.begin(), row1.end(), h_lgt.begin() + (b * 2 + 1) * V);
+    }
+    auto distribution = [](const std::array<float, V>& row, float temperature, float min_p) {
+        std::array<double, V> p{};
+        const double mx = *std::max_element(row.begin(), row.end());
+        const double cut = mx + std::log(static_cast<double>(min_p)) * temperature;
+        double z = 0.0;
+        for (int v = 0; v < V; ++v) {
+            if (static_cast<double>(row[v]) >= cut) {
+                p[v] = std::exp((static_cast<double>(row[v]) - mx) / temperature);
+                z += p[v];
+            }
+        }
+        for (double& x : p) x /= z;
+        return p;
+    };
+    // Stratum 0 = even logit rows (row0, draft position); stratum 1 = odd logit rows (row1, bonus).
+    constexpr int Strata = 2;
+    const std::array<std::array<double, V>, Strata> target = {{
+        distribution(row0, TargetT, TargetMinP),
+        distribution(row1, TargetT, TargetMinP)
+    }};
+
+    DraftPolicyInput policy_input{};
+    policy_input.target_temperature = TargetT;
+    policy_input.target_min_p = TargetMinP;
+    policy_input.env_temperature_scale = 0.92f;
+    policy_input.fitq2_tp2 = true;
+    policy_input.flash_tp = true;
+    policy_input.path = DraftDescriptorPath::Chain;
+    policy_input.legacy = true;
+    const DraftPolicyValues legacy = make_draft_policy(policy_input);
+    policy_input.legacy = false;
+    const DraftPolicyValues unified = make_draft_policy(policy_input);
+    policy_input.path = DraftDescriptorPath::FusedMulti;
+    const DraftPolicyValues fused = make_draft_policy(policy_input);
+    check_pass("73A: unified fused/fallback descriptor parity",
+               unified.temperature == fused.temperature && unified.min_p == fused.min_p,
+               std::abs(unified.min_p - fused.min_p), "min_p_diff");
+    check_pass("73A: legacy temperature preserves the shared default",
+               legacy.temperature == unified.temperature && unified.temperature == 0.97f,
+               std::abs(legacy.temperature - unified.temperature), "temperature_diff");
+    const DraftPolicyValues policies[2] = {legacy, unified};
+    std::array<std::array<double, V>, 2> q{};
+    for (int arm = 0; arm < 2; ++arm) {
+        // The proposal targets the draft position, whose logits are row0.
+        q[arm] = distribution(row0, policies[arm].temperature, policies[arm].min_p);
+        double z = 0.0;
+        for (int v = Support; v < V; ++v) q[arm][v] = 0.0;
+        for (double x : q[arm]) z += x;
+        for (double& x : q[arm]) x /= z;
+    }
+    double q_l1_diff = 0.0;
+    for (int v = 0; v < V; ++v) q_l1_diff += std::abs(q[0][v] - q[1][v]);
+    check_pass("73A: legacy/unified proposal q are distinct",
+               q_l1_diff > 1e-6, q_l1_diff, "q_l1_diff");
+    double target_row_l1_diff = 0.0;
+    for (int v = 0; v < V; ++v) target_row_l1_diff += std::abs(target[0][v] - target[1][v]);
+    const bool support_fixture_ok = q[0][5] > 0.0 && q[1][5] == 0.0 &&
+                                    target[0][5] > 0.0 && target[0][6] > 0.0 &&
+                                    target[1][7] > 0.0 && target_row_l1_diff > 1e-6;
+    check_pass("73A: fixture covers changed and outside support",
+               support_fixture_ok, std::abs(q[0][5] - q[1][5]), "q5_diff");
+    if (q_l1_diff <= 1e-6 || !support_fixture_ok) return;
+
+    SparseDraftArena arena{};
+    arena.max_proposals = B;
+    NC_CUDA_CHECK(cudaMalloc(&arena.ids, size_t(B) * SPARSE_DRAFT_MAX_K * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&arena.probs, size_t(B) * SPARSE_DRAFT_MAX_K * sizeof(double)));
+    NC_CUDA_CHECK(cudaMalloc(&arena.counts, size_t(B) * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&arena.sampled_q, size_t(B) * sizeof(double)));
+    NC_CUDA_CHECK(cudaMalloc(&arena.bitsets, size_t(B) * SPARSE_BITSET_U32 * sizeof(uint32_t)));
+    ParallelVerifyScratch pv{};
+    pv.max_rows = R;
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_max, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_argmax, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_z_in, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(double)));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_z_out, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(double)));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_best_key, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(uint64_t)));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_best_id, size_t(R) * PARALLEL_VERIFY_TILES * sizeof(int32_t)));
+    float* d_lgt = nullptr;
+    int32_t *d_win = nullptr, *d_acc = nullptr, *d_ntok = nullptr;
+    ParallelVerifyRowDesc* d_rd = nullptr;
+    ParallelVerifyLaneDesc* d_ld = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&d_lgt, h_lgt.size() * sizeof(float)));
+    NC_CUDA_CHECK(cudaMemcpy(d_lgt, h_lgt.data(), h_lgt.size() * sizeof(float), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&d_win, size_t(B) * (K + 1) * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_acc, size_t(B) * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_ntok, size_t(B) * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_rd, size_t(R) * sizeof(ParallelVerifyRowDesc)));
+    NC_CUDA_CHECK(cudaMalloc(&d_ld, size_t(B) * sizeof(ParallelVerifyLaneDesc)));
+
+    std::vector<int32_t> h_ids(size_t(B) * SPARSE_DRAFT_MAX_K, 0);
+    std::vector<double> h_probs(size_t(B) * SPARSE_DRAFT_MAX_K, 0.0);
+    std::vector<int32_t> h_counts(B, Support);
+    std::vector<uint32_t> h_bits(size_t(B) * SPARSE_BITSET_U32, 0);
+    std::vector<int32_t> h_win(B * (K + 1)), h_acc(B), h_ntok(B);
+    std::vector<double> h_sampled_q(B);
+    std::vector<ParallelVerifyLaneDesc> h_ld(B);
+    std::vector<ParallelVerifyRowDesc> h_rd(R);
+    auto prepare = [&](int arm, int iteration) {
+        std::fill(h_bits.begin(), h_bits.end(), 0);
+        for (int b = 0; b < B; ++b) {
+            int count = 0;
+            for (int m = 0; m < Support; ++m) {
+                const int index = b * SPARSE_DRAFT_MAX_K + m;
+                h_ids[index] = m;
+                h_probs[index] = q[arm][m];
+                if (q[arm][m] > 0.0) {
+                    h_bits[b * SPARSE_BITSET_U32 + (m >> 5)] |= 1u << (m & 31);
+                    ++count;
+                }
+            }
+            h_counts[b] = count;
+        }
+        for (int b = 0; b < B; ++b) {
+            const uint64_t seed = 0x73C000ULL + static_cast<uint64_t>(iteration) * B + b;
+            std::mt19937_64 proposal_rng(seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(arm + 1)));
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const double u = u01(proposal_rng);
+            double cumulative = 0.0;
+            int pick = 0;
+            for (int m = 0; m < Support; ++m) {
+                if (q[arm][m] > 0.0) pick = m;
+            }
+            for (int m = 0; m < Support; ++m) {
+                cumulative += q[arm][m];
+                if (u <= cumulative) { pick = m; break; }
+            }
+            h_win[b * (K + 1)] = 0;
+            h_win[b * (K + 1) + 1] = pick;
+            h_sampled_q[b] = q[arm][pick];
+            h_ld[b] = ParallelVerifyLaneDesc{
+                b * (K + 1), K, 2, b, b * (K + 1),
+                TargetT, TargetMinP, 0, seed, static_cast<uint64_t>(iteration + 1)};
+            for (int i = 0; i <= K; ++i) {
+                h_rd[b * (K + 1) + i] = ParallelVerifyRowDesc{
+                    b, i, i < K ? b : -1, i < K ? 2 : 0,
+                    i < K ? b * (K + 1) + i + 1 : -1,
+                    TargetT, TargetMinP, 0, seed, static_cast<uint64_t>(iteration + 1)};
+            }
+        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(arena.ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(arena.probs, h_probs.data(), h_probs.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(arena.counts, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(arena.bitsets, h_bits.data(), h_bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(arena.sampled_q, h_sampled_q.data(), h_sampled_q.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_win, h_win.data(), h_win.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_ld, h_ld.data(), h_ld.size() * sizeof(ParallelVerifyLaneDesc), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_rd, h_rd.data(), h_rd.size() * sizeof(ParallelVerifyRowDesc), cudaMemcpyHostToDevice, stream));
+    };
+    auto launch = [&]() {
+        launch_parallel_block_verify(d_lgt, R, B, V, d_rd, d_ld, arena, d_win, pv,
+                                     d_acc, d_ntok, true, stream, nullptr, nullptr, K);
+    };
+
+    // Per-stratum marginals: the first emitted token (draft if accepted, else the row0 residual)
+    // must follow row0's target; the bonus token emitted only on full acceptance (tau == K) is
+    // sampled from the odd row and must follow row1's target. Counts are never pooled across rows.
+    constexpr int MinStratumSamples = Batches * B / 2;
+    double max_tv = 0.0;
+    int min_stratum_samples = Batches * B;
+    size_t target_diff_bytes = 0;
+    for (int arm = 0; arm < 2; ++arm) {
+        int counts[Strata][V] = {};
+        int samples[Strata] = {};
+        for (int iteration = 0; iteration < Batches; ++iteration) {
+            prepare(arm, iteration);
+            launch();
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc, h_acc.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(h_ntok.data(), d_ntok, h_ntok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int b = 0; b < B; ++b) {
+                const bool accepted = h_acc[b] >= K;
+                const int first = accepted ? h_win[b * (K + 1) + 1] : h_ntok[b];
+                ++counts[0][first];
+                ++samples[0];
+                if (accepted) {
+                    ++counts[1][h_ntok[b]];
+                    ++samples[1];
+                }
+            }
+        }
+        double alpha = 0.0;
+        for (int v = 0; v < V; ++v) alpha += std::min(target[0][v], q[arm][v]);
+        for (int stratum = 0; stratum < Strata; ++stratum) {
+            double tv = 0.0;
+            for (int v = 0; v < V; ++v) {
+                tv += 0.5 * std::abs(static_cast<double>(counts[stratum][v]) / samples[stratum] -
+                                     target[stratum][v]);
+            }
+            max_tv = std::max(max_tv, tv);
+            min_stratum_samples = std::min(min_stratum_samples, samples[stratum]);
+            std::printf("    [73B detail] arm=%d row=%d T_d=%.4f min_p_d=%.4f TV=%.5f samples=%d\n",
+                        arm, stratum, policies[arm].temperature, policies[arm].min_p, tv,
+                        samples[stratum]);
+        }
+        std::printf("    [73B detail] arm=%d accept_rate=%.5f expected_acceptance=%.5f\n",
+                    arm, static_cast<double>(samples[1]) / samples[0], alpha);
+        std::vector<float> readback(h_lgt.size());
+        NC_CUDA_CHECK(cudaMemcpy(readback.data(), d_lgt, h_lgt.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_lgt.size(); ++i) {
+            if (std::memcmp(&readback[i], &h_lgt[i], sizeof(float)) != 0) target_diff_bytes += sizeof(float);
+        }
+    }
+    check_pass("73B: each logit row has enough stratified samples",
+               min_stratum_samples >= MinStratumSamples,
+               static_cast<double>(min_stratum_samples), "min_samples");
+    check_pass("73B: legacy/unified q preserve sampled per-row marginals within TV tolerance",
+               min_stratum_samples >= MinStratumSamples && max_tv < 0.025, max_tv, "max_TV");
+    check_pass("73B: target logits remain bitwise fixed",
+               target_diff_bytes == 0, static_cast<double>(target_diff_bytes), "diff_bytes");
+
+    int device = 0;
+    cudaDeviceProp device_prop{};
+    NC_CUDA_CHECK(cudaGetDevice(&device));
+    NC_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, device));
+    const size_t flush_bytes = std::max<size_t>(64ULL * 1024 * 1024,
+        2ULL * static_cast<size_t>(device_prop.l2CacheSize) + 16ULL * 1024 * 1024);
+    uint8_t* d_flush = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&d_flush, flush_bytes));
+    cudaEvent_t start = nullptr, stop = nullptr;
+    NC_CUDA_CHECK(cudaEventCreate(&start));
+    NC_CUDA_CHECK(cudaEventCreate(&stop));
+    double elapsed_ms[2] = {};
+    int timing_runs[2] = {};
+    for (int phase = 0; phase < 4; ++phase) {
+        const int arm = (phase == 0 || phase == 3) ? 0 : 1; // A/B/B/A
+        for (int iteration = 0; iteration < 16; ++iteration) {
+            prepare(arm, Batches + phase * 16 + iteration);
+            NC_CUDA_CHECK(cudaMemsetAsync(d_flush, phase + iteration, flush_bytes, stream));
+            NC_CUDA_CHECK(cudaEventRecord(start, stream));
+            launch();
+            NC_CUDA_CHECK(cudaEventRecord(stop, stream));
+            NC_CUDA_CHECK(cudaEventSynchronize(stop));
+            float ms = 0.0f;
+            NC_CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+            elapsed_ms[arm] += ms;
+            ++timing_runs[arm];
+        }
+    }
+    const double legacy_ms = elapsed_ms[0] / timing_runs[0];
+    const double unified_ms = elapsed_ms[1] / timing_runs[1];
+    std::printf("    [73C cold-L2 ABBA verify-only] l2=%d flush=%zuB legacy=%.6f ms unified=%.6f ms delta=%+.2f%% (32 runs/arm)\n",
+                device_prop.l2CacheSize, flush_bytes, legacy_ms, unified_ms,
+                100.0 * (unified_ms - legacy_ms) / legacy_ms);
+    check_pass("73C: isolated cold-L2 ABBA hook completed",
+               timing_runs[0] == 32 && timing_runs[1] == 32,
+               timing_runs[0] + timing_runs[1], "timed_launches");
+    std::vector<float> final_readback(h_lgt.size());
+    NC_CUDA_CHECK(cudaMemcpy(final_readback.data(), d_lgt, h_lgt.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < h_lgt.size(); ++i) {
+        if (std::memcmp(&final_readback[i], &h_lgt[i], sizeof(float)) != 0) target_diff_bytes += sizeof(float);
+    }
+    check_pass("73C: target logits remain bitwise fixed after timing",
+               target_diff_bytes == 0, static_cast<double>(target_diff_bytes), "diff_bytes");
+
+    NC_CUDA_CHECK(cudaEventDestroy(start));
+    NC_CUDA_CHECK(cudaEventDestroy(stop));
+    cudaFree(d_flush);
+    cudaFree(arena.ids); cudaFree(arena.probs); cudaFree(arena.counts);
+    cudaFree(arena.sampled_q); cudaFree(arena.bitsets);
+    cudaFree(pv.tile_max); cudaFree(pv.tile_argmax); cudaFree(pv.tile_z_in);
+    cudaFree(pv.tile_z_out); cudaFree(pv.tile_best_key); cudaFree(pv.tile_best_id);
+    cudaFree(d_lgt); cudaFree(d_win); cudaFree(d_acc); cudaFree(d_ntok);
+    cudaFree(d_rd); cudaFree(d_ld);
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -16942,6 +17237,7 @@ int main(int argc, char** argv) {
     bool only_66 = false;
     bool only_67 = false;
     bool only_68 = false;
+    bool only_copy_draft = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -16956,6 +17252,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-66") only_66 = true;
         if (std::string(argv[i]) == "--only-67") only_67 = true;
         if (std::string(argv[i]) == "--only-68") only_68 = true;
+        if (std::string(argv[i]) == "--only-copy-draft") only_copy_draft = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -16966,10 +17263,16 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     NC_CUDA_CHECK(cudaStreamCreate(&stream));
-    cublasLtCreate(&lt);
-    warmup_sparse_mqa_kernels();
 
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
+    if (only_copy_draft) {
+        test_copy_draft_and_temp_policy(stream);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    cublasLtCreate(&lt);
+    warmup_sparse_mqa_kernels();
     if (only_64) {
         test_fitq2_round29_kernels(stream);
         cublasLtDestroy(lt);
