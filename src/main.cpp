@@ -527,8 +527,9 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"decode_steps_total\":" << m.decode_steps_total
                        << ",\"decode_rows_total\":" << m.decode_rows_total
                        << ",\"decode_gpu_us_total\":" << m.decode_gpu_us_total
-                       << ",\"decode_step_us_total\":" << m.decode_step_us_total
-                       << "}\n";
+                       << ",\"decode_step_us_total\":" << m.decode_step_us_total;
+                    nc::LiveRates::write_json(os, m.decode_tokens_per_second, m.prefill_tokens_per_second);
+                    os << "}\n";
                     send_all(cli, os.str());
                     close(cli);
                     return;

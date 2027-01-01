@@ -14,6 +14,7 @@
 #include "nc_config.h"
 #include "nc_graph_lru.h"
 #include "nc_kernels.cuh"
+#include "nc_live_rates.h"
 #include "nc_think_budget.h"
 #include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
@@ -83,6 +84,8 @@ struct EngineMetricsSnapshot {
     uint64_t decode_rows_total       = 0;
     uint64_t decode_gpu_us_total     = 0;
     uint64_t decode_step_us_total    = 0;
+    double decode_tokens_per_second  = 0.0;
+    double prefill_tokens_per_second = 0.0;
 };
 
 struct SpecLane {
@@ -575,6 +578,7 @@ private:
     std::atomic<uint64_t> decode_rows_total_{0};
     std::atomic<uint64_t> decode_gpu_us_total_{0};
     std::atomic<uint64_t> decode_step_us_total_{0};
+    LiveRates live_rates_;
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;

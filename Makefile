@@ -64,9 +64,11 @@ SHM_OBJ     := $(BUILD_DIR)/shm_ring.o
 SHM_SO      := $(BUILD_DIR)/libnc_shm.so
 ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
+RATES_OBJ   := $(BUILD_DIR)/live_rates.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
+RATES_TEST_OBJ := $(BUILD_DIR)/test_live_rates.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(BUILD_DIR)/test_live_rates
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
@@ -100,16 +102,25 @@ $(ENGINE_OBJ): src/engine.cu | $(BUILD_DIR)
 $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
+$(RATES_OBJ): src/live_rates.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ) $(RATES_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(RATES_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+$(RATES_TEST_OBJ): tests/test_live_rates.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/test_live_rates: $(RATES_TEST_OBJ) $(RATES_OBJ)
+	$(CXX) -pthread $(RATES_TEST_OBJ) $(RATES_OBJ) -o $@
+
+$(filter-out $(BUILD_DIR)/test_live_rates,$(HOST_TESTS)): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)

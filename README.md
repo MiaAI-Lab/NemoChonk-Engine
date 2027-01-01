@@ -482,7 +482,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | Env Flag | Default | Purpose |
 |---|---|---|
 | `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (`GDP_QUANT=mxfp4` / `TRUNK_QUANT=mxfp4`: keep MXFP8 weights for prefill, add MXFP4 copies for decode up to 32 rows; opt-in `int4_g32` trunk for max decode) |
-| `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
+| `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/health`, `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default); use `HOST=::` for an IPv6 wildcard bind |
 | `API_KEY` | *(unset)* | Optional opt-in key for `/v1/*` endpoints, sent as `Authorization: Bearer` or `x-api-key` (keyless when unset) |
@@ -503,6 +503,12 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_LONG_COPY` | `7` | Copied drafts per step after a 12-token match, with one decoding session (`0` = at most 3) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
+
+## Health monitoring
+
+`GET /health` retains the native flat counters and adds TensorFold-compatible monitoring fields: `model`, `model_ids`, `max_batch_size`, `warming`, `backend`, and `live`. The `live` object reports `connections` (active plus pending requests), `waiting`, `decode_tokens_per_second`, and `prefill_tokens_per_second`.
+
+Decode is aggregate emitted tokens over the last two seconds divided by two. Prefill is the latest completed prompt pass's uncached tokens divided by its duration, held for two seconds and then zero. Rates are rounded to one decimal in the HTTP response. These engine-side values are shared by all HTTP workers.
 
 ## Query Example
 
@@ -596,6 +602,8 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 `tests/test_conversations.py` encodes prompts with the real Tekken v15 tokenizer, so it reads `tekken.json` from
 `MODEL_DIR` (default: `DEFAULT_MODEL_DIR` in `scripts/config.sh`) and skips when the file is missing.
+
+To include the `dgx-display-writer` health contract and loopback HTTP test, set `DGX_DISPLAY_WRITER` to its Python file before running the Python suite.
 
 ## Credits
 
