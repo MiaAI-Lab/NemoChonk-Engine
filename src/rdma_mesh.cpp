@@ -343,7 +343,28 @@ struct P2pHostProbe {
     int32_t  dev_id    = -1;
     int32_t  want_p2p  = 0;
     char     shm_name[64]{};
+    cudaUUID_t card{};          // the card itself; dev_id only counts the cards this process can see
 };
+
+bool card_uuid(int dev, cudaUUID_t& out) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
+    out = prop.uuid;
+    return true;
+}
+
+bool same_card(const cudaUUID_t& a, const cudaUUID_t& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
+
+// The number this process gives to a peer's card, or -1 when CUDA_VISIBLE_DEVICES hides it here.
+int visible_ordinal(const cudaUUID_t& card) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return -1;
+    for (int i = 0; i < n; ++i) {
+        cudaUUID_t u{};
+        if (card_uuid(i, u) && same_card(u, card)) return i;
+    }
+    return -1;
+}
 
 uint64_t local_host_hash() {
     char buf[256]{};
@@ -427,6 +448,7 @@ struct RdmaMesh::Impl {
         P2pHostProbe my_probe{};
         my_probe.host_hash = local_host_hash();
         my_probe.dev_id    = dev_id;
+        want_p2p = want_p2p && card_uuid(dev_id, my_probe.card);
         my_probe.want_p2p  = want_p2p ? 1 : 0;
         int shm_fd = -1;
         std::string created_shm_name;
@@ -458,26 +480,37 @@ struct RdmaMesh::Impl {
         }
 
         bool eligible = true;
+        const char* why = "a rank did not ask for it, or runs on another host";
         for (int p = 0; p < world; ++p) {
             if (!all_probes[p].want_p2p || all_probes[p].host_hash != all_probes[0].host_hash) {
                 eligible = false;
                 break;
             }
             for (int q = p + 1; q < world; ++q) {
-                if (all_probes[p].dev_id == all_probes[q].dev_id) eligible = false;
+                if (same_card(all_probes[p].card, all_probes[q].card)) {
+                    eligible = false;
+                    why = "two ranks use the same GPU (start each rank with its own --device)";
+                }
             }
         }
+        // With one visible card per process (CUDA_VISIBLE_DEVICES) the peer has no number here to ask about.
+        // cudaIpcOpenMemHandle() can open its memory all the same, and fails below if the cards cannot reach each other.
+        std::vector<int> peer_dev(world, -1);
         if (eligible) {
             for (int p = 0; p < world; ++p) {
                 if (p == rank) continue;
+                peer_dev[p] = visible_ordinal(all_probes[p].card);
+                if (peer_dev[p] < 0) continue;
                 int can = 0;
-                if (cudaDeviceCanAccessPeer(&can, dev_id, all_probes[p].dev_id) != cudaSuccess || !can) {
+                if (cudaDeviceCanAccessPeer(&can, dev_id, peer_dev[p]) != cudaSuccess || !can) {
                     eligible = false;
+                    why = "the GPUs cannot access each other's memory";
                     break;
                 }
             }
         }
         if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, eligible)) {
+            if (want_p2p && !eligible) std::fprintf(stderr, "[p2p] Rank %d/%d: no local GPU P2P: %s\n", rank, world, why);
             if (shm_fd >= 0) close(shm_fd);
             if (!created_shm_name.empty()) shm_unlink(created_shm_name.c_str());
             return false;
@@ -525,8 +558,8 @@ struct RdmaMesh::Impl {
         // Enable CUDA P2P access and exchange GPU VRAM data slabs via CUDA IPC
         bool ipc_ok = true;
         for (int p = 0; p < world && ipc_ok; ++p) {
-            if (p == rank) continue;
-            cudaError_t ce = cudaDeviceEnablePeerAccess(all_probes[p].dev_id, 0);
+            if (p == rank || peer_dev[p] < 0) continue;
+            cudaError_t ce = cudaDeviceEnablePeerAccess(peer_dev[p], 0);
             if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
                 ipc_ok = false;
             } else if (ce == cudaErrorPeerAccessAlreadyEnabled) {
