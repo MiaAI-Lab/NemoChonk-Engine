@@ -2,6 +2,11 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## Unreleased — per-rank weight sets for lossless Flash
+
+### Added
+- **Per-rank weight sets (`scripts/build_rank_local.py`):** `build` writes one tensor-parallel rank's set of a lossless Flash checkpoint (the trunk's expert tensors cut to that rank's part, everything else whole, `~90 GiB` instead of `~241 GiB` per box at TP=4) with its manifest `rank-local.json`, and `check` re-reads a set against the manifest and optionally byte for byte against the whole checkpoint. The weight loader reads expert tensors stored whole or cut, and the engine refuses a set whose `rank-local.json` names another rank, rank count or format version, an unfinished set, and cut tensors without a manifest (`include/nc_expert_slice.h`, `include/nc_rank_set.h`). Host tests: `test_expert_slice`, `test_rank_set`, `tests/test_build_rank_local.py`.
+
 ## v1.1 — 2026-12-30
 
 ### Changed
