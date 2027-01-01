@@ -137,14 +137,15 @@ public:
         if (place == storing_) abort(); // Another slot had the same prompt.
         for (auto& [earlier, mark] : marks_)
             if (mark.text.tokens.size() < text.tokens.size() && mark.users.erase(slot)) mark.replaced = true;
-        auto [it, is_new] = marks_.try_emplace(place);
-        Mark& m = it->second;
-        if (is_new) {
-            const Origin& from = origins_[slot];
-            m.text = std::move(text); m.own(from.file); m.not_before = from.not_before;
-        }
-        m.stored = m.replaced = false; // Its file may have been deleted to make room.
-        m.users.insert(slot);
+        mark(slot, place, std::move(text), false);
+    }
+    // The slot's answer has ended, and the state after it is saved at `place`. It is marked as the prompt's state is,
+    // with the same least size, and with the same least growth when its storing begins. It does not replace the
+    // prompt's state: the next request is sure to start with that one, and may leave out a part of the answer.
+    void reply_done(int slot, int place, Snapshot text) {
+        if (text.tokens.size() < cfg_.min_tokens) return;
+        if (place == storing_) abort(); // Another slot had the same answer.
+        mark(slot, place, std::move(text), true);
     }
     // The slot's request has ended, whatever the reason. The time without use starts here.
     void finished(int slot, Clock::time_point now) {
@@ -166,6 +167,7 @@ public:
             if (starts_with(gone.text.tokens, gone.text.image_spans, mark.text, mark.text.tokens.size()) &&
                 (!left || mark.text.tokens.size() > left->text.tokens.size())) left = &mark;
         if (!left) return;
+        left->reply = false; // A prompt started with it, so the next request does as well.
         left->users.insert(gone.users.begin(), gone.users.end());
         const bool in_older = !gone.stored && gone.file.found &&
             gone.file.metadata.num_tokens >= left->text.tokens.size() && cache_.has(gone.file.metadata);
@@ -220,6 +222,7 @@ private:
         Clock::time_point last_used{}, not_before{};
         bool stored = false;  // Nothing left to do, also when the file was deleted later to make room.
         bool replaced = false; // By a later state of the conversation.
+        bool reply = false;   // The state after an answer, not that of a prompt.
         // Not a file with more than this text: that one belongs to another branch of the conversation, or to one whose
         // prompt ended with what the web server adds only for an answer.
         void own(const LookupResult& f) {
@@ -240,6 +243,17 @@ private:
             not_before = std::max(not_before, t);
         }
     };
+    void mark(int slot, int place, Snapshot text, bool reply) {
+        auto [it, is_new] = marks_.try_emplace(place);
+        Mark& m = it->second;
+        m.reply = reply && (is_new || m.reply); // The same state as a prompt's is a prompt's.
+        if (is_new) {
+            const Origin& from = origins_[slot];
+            m.text = std::move(text); m.own(from.file); m.not_before = from.not_before;
+        }
+        m.stored = m.replaced = false; // Its file may have been deleted to make room.
+        m.users.insert(slot);
+    }
     Clock::time_point due(const Mark& m) const {
         return std::max(m.last_used + std::chrono::seconds(cfg_.idle_s), m.not_before);
     }
@@ -250,18 +264,25 @@ private:
         return run(c);
     }
     void begin(Clock::time_point now) {
+        // Of those that are due at the same time the state after an answer comes last: it then counts as stored in the
+        // file of its prompt, when it has less than the least growth over it.
+        const auto before = [this](const Mark& a, const Mark& b) {
+            return due(a) != due(b) ? due(a) < due(b) : !a.reply && b.reply;
+        };
         auto next = marks_.end();
         for (auto it = marks_.begin(); it != marks_.end(); ++it)
             if (it->second.waits() && due(it->second) <= now &&
-                (next == marks_.end() || due(it->second) < due(next->second))) next = it;
+                (next == marks_.end() || before(it->second, next->second))) next = it;
         if (next == marks_.end()) return;
         Mark& m = next->second;
         const LookupResult hit = cache_.stored_in(m.text.tokens, m.text.image_spans, m.text.mtp_valid);
         if (hit.found) {
-            cache_.rely_on(hit, m.text);
+            // The state after an answer does not keep the file: the next state of its conversation replaces it.
+            if (!m.reply) cache_.rely_on(hit, m.text);
             cache_.exact(hit.metadata); // Counts as a use of the file.
             m.in = hit.metadata;
             m.stored = true;
+            drop_earlier(next->first);
             return;
         }
         RankCommand c;
@@ -285,19 +306,33 @@ private:
         m.stored = true;
         if (older.found && older.metadata.num_tokens < key_.num_tokens && !needed(older, place, m.text))
             run(RankOp::Drop, older.metadata);
+        drop_earlier(place);
         for (;;) {
             const LookupResult oldest = cache_.over_limit(key_);
             if (!oldest.found || !run(RankOp::Drop, oldest.metadata)) break;
         }
     }
+    // The conversation at `place` is stored now. The earlier states that it replaced may have files of their own that
+    // it did not take over, such as the file of a prompt beside that of its answer: those go as its older file does.
+    void drop_earlier(int place) {
+        const Mark& m = marks_[place];
+        for (auto& [other, earlier] : marks_) {
+            const LookupResult& file = earlier.file;
+            if (!earlier.replaced || !file.found || file.metadata.num_tokens >= m.in.num_tokens ||
+                !starts_with(m.text.tokens, m.text.image_spans, earlier.text, earlier.text.tokens.size()) ||
+                !cache_.has(file.metadata) || needed(file, place, m.text)) continue;
+            run(RankOp::Drop, file.metadata);
+        }
+    }
     // Whether another conversation needs the older file of the one at `place`: one in memory or still being read that
-    // starts with it, or one that was not stored because of it.
+    // starts with it, or one that was not stored because of it. Not the state after an answer: the next request is
+    // not sure to start with it, so it keeps no file but its own.
     bool needed(const LookupResult& older, int place, const Snapshot& text) const {
         if (cache_.others_rely_on(older, text)) return true;
         const size_t len = static_cast<size_t>(older.metadata.num_tokens);
         for (const auto& [other, mark] : marks_)
-            if (other != place && !mark.replaced && starts_with(mark.text.tokens, mark.text.image_spans, text, len))
-                return true;
+            if (other != place && !mark.replaced && !mark.reply &&
+                starts_with(mark.text.tokens, mark.text.image_spans, text, len)) return true;
         for (const auto& [slot, from] : origins_)
             if (starts_with(from.prompt, from.spans, text, len)) return true;
         return false;

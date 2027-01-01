@@ -581,7 +581,7 @@ private:
     bool nvme_store_on_rank(const nvme_prefix::RankCommand& cmd);
     void nvme_worker_store(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_mark_prompt(int slot_idx, const std::vector<int>& prompt_ids, int cache_before_suffix,
-                          const std::vector<ImageSpanKey>& img_spans);
+                          const std::vector<ImageSpanKey>& img_spans, bool reply = false);
 
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 

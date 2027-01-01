@@ -602,6 +602,256 @@ void test_newest_turn_dropped() {
     }
 }
 
+// The state after an answer is marked too, under the least size of a prompt.
+void test_reply_crosses_least_size() {
+    Lane l;
+    const auto p = text(30000, 1), r = grown(p, 5000, 2);
+    l.store->use(0, p, {});
+    l.store->prompt_done(0, 1, snap(p));            // Too short for a mark.
+    l.store->reply_done(0, 2, snap(r));
+    CHECK(!l.store->wait(T0));                      // In use until its request has ended.
+    l.store->finished(0, T0);
+    CHECK(l.store->wait(T0) == Clock::duration(seconds(60)));
+    l.settle(T0 + milliseconds(59999));
+    CHECK(l.ops(RankOp::Begin) == 0);
+    l.settle(T0 + seconds(60));
+    CHECK(l.has(r) && l.files("") == 1 && l.log.empty());
+}
+
+void test_reply_below_least_size_or_growth() {
+    { // Below the least size.
+        Lane l;
+        const auto p = text(30000, 1);
+        l.store->use(0, p, {});
+        l.store->prompt_done(0, 1, snap(p));
+        l.store->reply_done(0, 2, snap(grown(p, 2767, 2)));
+        l.store->finished(0, T0);
+        CHECK(!l.store->wait(T0));
+        l.settle(T0 + seconds(1000));
+        CHECK(l.ops(RankOp::Begin) == 0 && l.files("") == 0);
+    }
+    const auto a = text(40000, 1);
+    // Over the file of its own prompt, which is stored first, whichever of the two has the lower place.
+    for (int reply_place : {1, 9}) {
+        for (size_t more : {size_t{300}, size_t{32767}, size_t{32768}}) {
+            Lane l;
+            const auto r = grown(a, more, 2);
+            l.store->use(0, a, {});
+            l.store->prompt_done(0, 5, snap(a));
+            l.store->reply_done(0, reply_place, snap(r));
+            l.store->finished(0, T0);
+            l.settle(T0 + seconds(1000));
+            const bool grew = more >= 32768;
+            CHECK(l.has(a) && l.has(r) == grew && l.ops(RankOp::Begin) == (grew ? 2 : 1));
+            CHECK(!l.store->wait(T0 + seconds(1000)) && l.log.empty());
+        }
+    }
+    { // Over the file of an earlier turn.
+        Lane l;
+        l.ask(0, a, T0); l.settle(T0 + seconds(60));
+        const auto b = grown(a, 100, 3);
+        l.store->use(0, b, {});
+        l.store->prompt_done(0, 1, snap(b));
+        l.store->reply_done(0, 2, snap(grown(b, 200, 4)));
+        l.store->finished(0, T0 + seconds(100));
+        l.settle(T0 + seconds(1000));
+        CHECK(l.ops(RankOp::Begin) == 1 && l.has(a) && l.files("") == 1 && !l.store->wait(T0 + seconds(1000)));
+    }
+}
+
+// The table of saved prefixes is full: the state after the answer takes the place of its own prompt's state, which is
+// dropped before the request has ended.
+void test_reply_after_its_prompt_was_dropped() {
+    const auto a = text(40000, 1), r = grown(a, 300, 2);
+    for (bool earlier : {false, true}) {
+        Lane l;
+        if (earlier) l.ask(0, text(35000, 1), T0 - seconds(10)); // The turn before is still in memory, and not stored.
+        l.store->use(1, a, {});
+        l.store->prompt_done(1, 3, snap(a));
+        l.store->dropped(3);
+        l.store->reply_done(1, 3, snap(r));
+        CHECK(!l.store->wait(T0));
+        l.store->finished(1, T0);
+        CHECK(l.store->wait(T0) == Clock::duration(seconds(60)));
+        l.settle(T0 + seconds(1000));
+        // With the turn before, that one is stored, and the answer has less than the least growth over it.
+        CHECK(l.has(earlier ? text(35000, 1) : r) && l.files("") == 1 && l.cache[0]->stored_in(r, {}, true).found);
+        CHECK(!l.store->wait(T0 + seconds(1000)) && l.log.empty());
+    }
+}
+
+// Every order in which the scheduler publishes the state after an answer, drops saved prefixes and ends the request.
+void test_reply_in_every_order() {
+    enum Publish { NewPlace, PromptsPlace, OthersPlace, NotPublished };
+    enum Later { Nothing, Prompt, Reply, PromptThenReply, ReplyThenPrompt };
+    const auto other = text(50000, 7);
+    for (size_t prompt_len : {size_t{30000}, size_t{40000}}) {
+        const auto p = text(prompt_len, 1), r = grown(p, 3000, 2);
+        const bool prompt_marked = prompt_len >= 32768;
+        for (Publish publish : {NewPlace, PromptsPlace, OthersPlace, NotPublished}) {
+            for (Later later : {Nothing, Prompt, Reply, PromptThenReply, ReplyThenPrompt}) {
+                Lane l;
+                l.ask(2, other, T0 - seconds(1000), 5); l.settle(T0 - seconds(900));
+                CHECK(l.has(other));
+                l.store->use(0, p, {});
+                l.store->prompt_done(0, 1, snap(p));
+                int prompt_place = 1, reply_place = -1;
+                if (publish == NewPlace) reply_place = 3;
+                if (publish == PromptsPlace) { l.store->dropped(1); prompt_place = -1; reply_place = 1; }
+                if (publish == OthersPlace) { l.store->dropped(2); reply_place = 2; }
+                if (reply_place >= 0) l.store->reply_done(0, reply_place, snap(r));
+                l.store->finished(0, T0);
+                const auto drop = [&](int& place) { if (place >= 0) l.store->dropped(place); place = -1; };
+                if (later == Prompt || later == PromptThenReply) drop(prompt_place);
+                if (later != Nothing && later != Prompt) drop(reply_place);
+                if (later == ReplyThenPrompt) drop(prompt_place);
+                // What is left in memory of the conversation, and is long enough to be stored.
+                const std::vector<int32_t>* left = reply_place >= 0 ? &r : prompt_place >= 0 && prompt_marked ? &p : nullptr;
+                CHECK(l.store->wait(T0).has_value() == (left != nullptr));
+                l.settle(T0 + seconds(1000));
+                CHECK(!left || l.cache[0]->stored_in(*left, {}, true).found);
+                CHECK(l.ops(RankOp::Begin) == (left ? 2 : 1) && l.log.empty() && !l.store->wait(T0 + seconds(1000)));
+            }
+        }
+    }
+}
+
+// The state after the answer does not take the place of the prompt's state in the store.
+void test_reply_beside_its_prompt() {
+    const auto p = text(40000, 1);
+    const auto turn = [](Lane& l, const std::vector<int32_t>& prompt, const std::vector<int32_t>& reply, int place, int at) {
+        l.store->use(0, prompt, {});
+        l.store->prompt_done(0, place, snap(prompt));
+        l.store->reply_done(0, place + 1, snap(reply));
+        l.store->finished(0, T0 + seconds(at));
+        l.settle(T0 + seconds(at + 60));
+    };
+    { // The next request leaves the thinking text out: it still starts with the file of the prompt.
+        Lane l;
+        const std::vector<int32_t> thinking = text(500, 2), answer = text(300, 3), question = text(20, 4);
+        auto r = p;
+        r.insert(r.end(), thinking.begin(), thinking.end());
+        r.insert(r.end(), answer.begin(), answer.end());
+        turn(l, p, r, 0, 0);
+        auto next = p;
+        next.insert(next.end(), answer.begin(), answer.end());
+        next.insert(next.end(), question.begin(), question.end());
+        const auto hit = l.cache[0]->longest_prefix(snap(next));
+        CHECK(hit.found && hit.metadata.num_tokens == p.size() && l.files("") == 1);
+    }
+    { // The next request contains the whole answer: only the longer file is left, as without the answer's mark.
+        Lane l;
+        const auto r = grown(p, 800, 2), p2 = grown(r, 32768, 3), r2 = grown(p2, 800, 4);
+        turn(l, p, r, 0, 0);
+        CHECK(l.has(p) && l.ops(RankOp::Begin) == 1);
+        turn(l, p2, r2, 2, 100);
+        CHECK(l.has(p2) && !l.has(p) && l.files("") == 1 && l.ops(RankOp::Begin) == 2 && l.log.empty());
+    }
+}
+
+// A later state of a conversation is stored: its older files go, with marks of answers as without them.
+void test_reply_leaves_one_file() {
+    const auto turn = [](Lane& l, const std::vector<int32_t>& prompt, const std::vector<int32_t>& reply, int place, int at) {
+        l.store->use(0, prompt, {});
+        l.store->prompt_done(0, place, snap(prompt));
+        l.store->reply_done(0, place + 1, snap(reply));
+        l.store->finished(0, T0 + seconds(at));
+        l.settle(T0 + seconds(at + 60));
+    };
+    { // Six turns, and each next request leaves the thinking text out.
+        Lane l;
+        const std::vector<int32_t> thinking = text(500, 2), answer = text(300, 3);
+        auto p = text(40000, 1);
+        for (int t = 0; t < 6; ++t) {
+            auto r = p;
+            r.insert(r.end(), thinking.begin(), thinking.end());
+            r.insert(r.end(), answer.begin(), answer.end());
+            turn(l, p, r, 2 * t, 100 * t);
+            CHECK(l.has(p) && l.files("") == 1 && l.ops(RankOp::Begin) == t + 1 && l.log.empty());
+            p.insert(p.end(), answer.begin(), answer.end());
+            p = grown(p, 40000 - answer.size(), 10 + t);
+        }
+    }
+    // A long answer has a file of its own beside that of its prompt, until the next turn is settled: that one counts as
+    // stored in the answer's file, or is stored itself.
+    for (size_t more : {size_t{100}, size_t{40000}}) {
+        Lane l;
+        const auto p = text(40000, 1), r = grown(p, 40000, 2), p2 = grown(r, more, 3);
+        turn(l, p, r, 0, 0);
+        CHECK(l.has(p) && l.has(r) && l.files("") == 2);
+        turn(l, p2, grown(p2, 300, 4), 2, 100);
+        CHECK(!l.has(p) && l.has(more < 32768 ? r : p2) && l.files("") == 1 && l.log.empty());
+        CHECK(l.ops(RankOp::Begin) == (more < 32768 ? 2 : 3));
+    }
+    { // The file of another conversation stays, also while the next state of that one is not stored yet.
+        Lane l;
+        const auto x = text(40000, 5), x2 = grown(x, 40000, 6), p = text(50000, 1);
+        l.ask(7, x, T0, 3); l.settle(T0 + seconds(60));
+        l.store->use(3, x2, {}); l.store->prompt_done(3, 8, snap(x2));
+        turn(l, p, grown(p, 300, 2), 0, 100);
+        CHECK(l.has(x) && l.has(p) && l.files("") == 2);
+    }
+    { // The table was full: the turn before took over when the prompt's state was dropped, and has a file of its own.
+        Lane l;
+        const auto e = text(35000, 1), a = text(40000, 1), r = grown(a, 40000, 2), p2 = grown(r, 100, 3);
+        l.ask(0, e, T0 - seconds(10));
+        l.store->use(1, a, {});
+        l.store->prompt_done(1, 3, snap(a));
+        l.store->dropped(3);
+        l.store->reply_done(1, 3, snap(r));
+        l.store->finished(1, T0);
+        l.settle(T0 + seconds(60));
+        CHECK(l.has(e) && l.has(r) && l.files("") == 2);
+        turn(l, p2, grown(p2, 300, 4), 4, 100);
+        CHECK(!l.has(e) && l.has(r) && l.files("") == 1 && l.log.empty());
+    }
+}
+
+// A full table drops the prompt's state of one branch while another branch is still answering: the state after the
+// answer before takes over as a prompt's state, and keeps the file that it is stored in.
+void test_reply_takes_over_for_a_branch() {
+    const auto p1 = text(40000, 1), r1 = grown(p1, 300, 2), a = grown(r1, 40000, 3), b = grown(r1, 40000, 4);
+    Lane l;
+    l.store->use(0, p1, {}); l.store->prompt_done(0, 0, snap(p1)); l.store->reply_done(0, 1, snap(r1));
+    l.store->finished(0, T0); l.settle(T0 + seconds(60));
+    CHECK(l.has(p1) && l.files("") == 1);
+    l.store->use(0, a, {}); l.store->prompt_done(0, 2, snap(a));
+    l.store->use(1, b, {}); l.store->prompt_done(1, 3, snap(b));
+    l.store->finished(1, T0 + seconds(100));
+    l.store->dropped(3);
+    l.store->finished(0, T0 + seconds(110));
+    l.settle(T0 + seconds(160)); l.settle(T0 + seconds(170));
+    const auto hit = l.cache[0]->longest_prefix(snap(grown(b, 100, 5)));
+    CHECK(l.has(p1) && l.has(a) && l.files("") == 2 && l.log.empty());
+    CHECK(hit.found && hit.metadata.num_tokens == p1.size());
+}
+
+// The state after an answer that is also the state of a prompt counts as that of a prompt.
+void test_reply_state_of_a_prompt() {
+    const auto a = text(40000, 1), b = grown(a, 500, 2), a2 = grown(a, 32768, 3);
+    Lane l;
+    l.ask(0, a, T0); l.settle(T0 + seconds(60));
+    l.store->use(1, b, {}); l.store->prompt_done(1, 3, snap(b)); l.store->finished(1, T0 + seconds(100));
+    l.store->use(2, a, {}); l.store->prompt_done(2, 0, snap(a));
+    l.store->reply_done(2, 3, snap(b));             // Another slot's answer ends in the same state.
+    l.store->finished(2, T0 + seconds(100));
+    l.ask(1, a2, T0 + seconds(100));
+    l.settle(T0 + seconds(160));
+    CHECK(l.has(a2) && l.has(a) && l.files("") == 2); // A prompt's state that is not stored by itself keeps the file.
+}
+
+// Two slots end their answers in the same state while it is being stored.
+void test_reply_while_its_state_is_stored() {
+    Lane l;
+    const auto p = text(30000, 1), r = grown(p, 5000, 2);
+    l.store->use(0, p, {}); l.store->reply_done(0, 1, snap(r)); l.store->finished(0, T0);
+    l.store->step(T0 + seconds(60), true);
+    l.store->step(T0 + milliseconds(60020), true);
+    CHECK(l.files(".tmp") == 1);
+    l.store->use(1, p, {}); l.store->reply_done(1, 1, snap(r));
+    CHECK(l.ops(RankOp::Abort) == 1 && l.files("") == 0);
+}
+
 void test_room() {
     const auto a = text(40000, 1), b = text(40000, 2), c = text(40000, 3), d = text(40000, 4);
     const auto store = [](Lane& l, int place, const std::vector<int32_t>& t, int at) {
@@ -697,6 +947,15 @@ int main() {
     test_refusal_and_failed_write();
     test_grown_conversation();
     test_newest_turn_dropped();
+    test_reply_crosses_least_size();
+    test_reply_below_least_size_or_growth();
+    test_reply_after_its_prompt_was_dropped();
+    test_reply_in_every_order();
+    test_reply_beside_its_prompt();
+    test_reply_leaves_one_file();
+    test_reply_takes_over_for_a_branch();
+    test_reply_state_of_a_prompt();
+    test_reply_while_its_state_is_stored();
     test_room();
     test_without_direct_io();
     test_equal_stores();

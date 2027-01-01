@@ -13989,9 +13989,10 @@ void NemoChonkEngine::nvme_worker_store(const TpCmdHeader& hdr, const std::vecto
     nvme_send_ack(hdr, ok, cmd.key);
 }
 
-// The prompt of a slot was read: marks its state without what the web server added only for this answer.
+// The prompt of a slot was read: marks its state without what the web server added only for this answer. With `reply`
+// the answer has ended, and `prompt_ids` are all tokens of the state after it, which is marked as well.
 void NemoChonkEngine::nvme_mark_prompt(int slot_idx, const std::vector<int>& prompt_ids, int cache_before_suffix,
-                                       const std::vector<ImageSpanKey>& img_spans) {
+                                       const std::vector<ImageSpanKey>& img_spans, bool reply) {
     if (!nvme_idle_) return;
     const size_t len = nvme_prefix::stored_prompt_len(prompt_ids.size(), cache_before_suffix, !img_spans.empty());
     if (len < nvme_config_.min_tokens) return;
@@ -14000,7 +14001,9 @@ void NemoChonkEngine::nvme_mark_prompt(int slot_idx, const std::vector<int>& pro
         if (static_cast<size_t>(std::max(0, e.len)) != len || !nvme_exportable(e) || !(e.image_spans == img_spans) ||
             !std::equal(e.tokens.begin(), e.tokens.end(), prompt_ids.begin())) continue;
         nvme_prefix::Snapshot text{e.tokens, {}, e.pages.size(), e.mtp_valid};
-        if (nvme_convert_spans(e.image_spans, len, text.image_spans)) nvme_idle_->prompt_done(slot_idx, i, std::move(text));
+        if (!nvme_convert_spans(e.image_spans, len, text.image_spans)) return;
+        if (reply) nvme_idle_->reply_done(slot_idx, i, std::move(text));
+        else nvme_idle_->prompt_done(slot_idx, i, std::move(text));
         return;
     }
 }
@@ -16335,6 +16338,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
                                       sess.d_mtp_hidden, sess.mtp_synced, false,
                                       lru_clock++, main_stream_);
+                // Before the request counts as ended below: publishing may have dropped the prompt's state.
+                nvme_mark_prompt(s, sess.committed_tokens, 0, sess.image_spans, /*reply=*/true);
             } else if (st.cur_pos > st.prompt_ckpt.len) {
                 st.save_checkpoint(st.gen_ckpt, sess.committed_tokens, sess.image_spans,
                                    sess.d_mtp_hidden, sess.mtp_synced, weights_.cfg.dim, main_stream_,
