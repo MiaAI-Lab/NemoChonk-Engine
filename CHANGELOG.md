@@ -2,6 +2,11 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **A non-streamed reply ran on past its `stop` string** until the model ended it or hit `max_tokens`: `/v1/chat/completions` and `/v1/completions` cut the text only after the engine finished, so the slot stayed busy and the client waited for tokens it never got. A match now ends the engine request at the token that completes it, as streamed replies already did (`_StopWatch` in `server/http_server.py`). Chat matches only the answer text, as before: never reasoning or tool calls. Replies without `stop` are unchanged (`tests/test_stop.py`).
+
 ## v1.1 — 2026-12-30
 
 ### Changed
