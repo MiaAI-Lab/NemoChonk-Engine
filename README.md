@@ -292,7 +292,7 @@ make test
 ./start.sh status
 ./start.sh banner
 DRY_RUN=1 ./start.sh
-./stop.sh
+./stop.sh          # local engine, and any Nano TP=2 or Flash cluster that is up
 ```
 
 ## Quick Start — NemoChonk-Nano TP=2 (Dual Spark)
@@ -341,6 +341,21 @@ cp scripts/local.sh.example scripts/local.sh
 ```
 
 ### 2. Launch (TP=4 lossless is the default; weights auto-download if missing)
+
+`./start.sh` with no extra arguments is still the single-GPU Nano launcher. The same script selects the other variants:
+
+```bash
+./start.sh nano --tp 2                         # Nano, 2 Sparks
+./start.sh flash                               # Preview full weights, 4 Sparks
+./start.sh flash --quant fitq                  # Preview FITQ-2 3.5 bpw, 2 Sparks
+./start.sh flash --quant fitq --tp 4           # Preview FITQ-2 3.5 bpw, 4 Sparks
+./start.sh flash --quant derisked              # Derisked full weights, 4 Sparks
+./start.sh flash --quant derisked-fitq         # Mia Derisked FITQ-2 3.5 bpw, 2 Sparks
+MODEL_DIR=... ./start.sh flash --quant fitq    # 3.4 bpw no-zeros (ragged layout is detected)
+./start.sh flash --quant fitq --local-p2p      # FITQ on 2 GPUs in one machine
+```
+
+`MODEL`, `QUANT`, and `TP` are the environment form. `TP` or `NC_LOCAL_P2P` alone does not change a bare `./start.sh`. The named scripts below remain.
 
 All start scripts automatically download the matching Hugging Face checkpoint (and PCA-256 sidecar when available) if it isn't already complete on disk (`AUTO_DOWNLOAD=0` to disable).
 

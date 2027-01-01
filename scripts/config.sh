@@ -45,17 +45,17 @@ if [[ "${NC_NO_LOCAL:-0}" != "1" && -f "${ROOT}/.env" ]]; then
 fi
 
 # 3. Defaults
-HF_REPO_ID="${HF_REPO_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+HF_REPO_ID="${HF_REPO_ID:-${NC_PRESET_HF_REPO:-mistralai/NemoChonk-Nano-95B-A7B-Preview}}"
 HF_CACHE_DIR="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
-DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
-MODEL_NAME="${MODEL_NAME:-NemoChonk-Nano}"
+DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${NC_PRESET_MODEL_DIR:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview}}"
+MODEL_NAME="${MODEL_NAME:-${NC_PRESET_MODEL_NAME:-NemoChonk-Nano}}"
 
 GDP_QUANT="${GDP_QUANT:-mxfp8}"          # bf16 | mxfp8 (recommended) | mxfp4 (MXFP4 decode, MXFP8 prefill)
 TRUNK_QUANT="${TRUNK_QUANT:-mxfp8}"      # bf16 | mxfp8 (recommended) | mxfp4 (MXFP4 decode, MXFP8 prefill)
 LM_HEAD_QUANT="${LM_HEAD_QUANT:-mxfp8}"  # bf16 | mxfp8
-MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"     # 512k context per slot (shared dynamic Paged FP8 KV+Idx pool)
-MAX_SLOTS="${MAX_SLOTS:-8}"              # Concurrent sequence slots (continuous batching, R<=32)
-HTTP_WORKERS="${HTTP_WORKERS:-4}"        # Multiprocess SO_REUSEPORT HTTP/tokenizer workers
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-${NC_PRESET_MAX_SEQ_LEN:-524288}}"     # 512k context per slot (shared dynamic Paged FP8 KV+Idx pool)
+MAX_SLOTS="${MAX_SLOTS:-${NC_PRESET_MAX_SLOTS:-8}}"              # Concurrent sequence slots (continuous batching, R<=32)
+HTTP_WORKERS="${HTTP_WORKERS:-${NC_PRESET_HTTP_WORKERS:-4}}"        # Multiprocess SO_REUSEPORT HTTP/tokenizer workers
 NC_USE_SYSTEMD="${NC_USE_SYSTEMD:-auto}"      # auto | 1 | 0 (0 = setsid + pidfiles)
 MTP_STEPS="${MTP_STEPS:-3}"              # MTP speculative draft steps
 SKIP_PCA="${SKIP_PCA:-0}"

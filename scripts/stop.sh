@@ -19,30 +19,43 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/
   systemctl --user reset-failed nemochonk-http nemochonk-engine 2>/dev/null || true
 fi
 
-for svc in http engine; do
-  if [[ -f "${RUN_DIR}/${svc}.pid" ]]; then
-    PID="$(tr -d '[:space:]' < "${RUN_DIR}/${svc}.pid")"
-    if [[ ! "${PID}" =~ ^[1-9][0-9]*$ ]]; then
-      echo "[stop] Ignoring invalid PID in ${RUN_DIR}/${svc}.pid: ${PID}" >&2
-      rm -f "${RUN_DIR}/${svc}.pid"
-      continue
-    fi
-    if kill -0 "${PID}" 2>/dev/null; then
-      echo "[stop] Stopping ${svc} (PID ${PID})..."
-      kill "${PID}" 2>/dev/null || true
-      for _ in $(seq 1 15); do
-        if ! kill -0 "${PID}" 2>/dev/null; then
-          break
-        fi
-        sleep 1
-      done
-      if kill -0 "${PID}" 2>/dev/null; then
-        echo "[stop] Force-killing ${svc} (PID ${PID})..."
-        kill -9 "${PID}" 2>/dev/null || true
-      fi
-    fi
-    rm -f "${RUN_DIR}/${svc}.pid"
+stop_pid_file() {
+  local pid_file="$1"
+  local label="$2"
+  local PID
+  if [[ ! -f "${pid_file}" ]]; then
+    return 0
   fi
+  PID="$(tr -d '[:space:]' < "${pid_file}")"
+  if [[ ! "${PID}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[stop] Ignoring invalid PID in ${pid_file}: ${PID}" >&2
+    rm -f "${pid_file}"
+    return 0
+  fi
+  if kill -0 "${PID}" 2>/dev/null; then
+    echo "[stop] Stopping ${label} (PID ${PID})..."
+    kill "${PID}" 2>/dev/null || true
+    for _ in $(seq 1 15); do
+      if ! kill -0 "${PID}" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+    if kill -0 "${PID}" 2>/dev/null; then
+      echo "[stop] Force-killing ${label} (PID ${PID})..."
+      kill -9 "${PID}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "${pid_file}"
+}
+
+for svc in http engine; do
+  stop_pid_file "${RUN_DIR}/${svc}.pid" "${svc}"
 done
+shopt -s nullglob
+for pid_file in "${RUN_DIR}"/engine-rank*.pid; do
+  stop_pid_file "${pid_file}" "$(basename "${pid_file}" .pid)"
+done
+shopt -u nullglob
 rm -f "${SOCK_PATH}"
 echo "[stop] Stopped."

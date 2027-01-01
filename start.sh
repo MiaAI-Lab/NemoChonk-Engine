@@ -23,9 +23,31 @@
 #   ENGINE_TIMEOUT=1800     Seconds to wait for engine socket
 #   SMOKE_TEST=1            Run tiny /v1/chat/completions probe after startup
 #   NO_ANIM=1 / NO_COLOR=1  Static / monochrome banner
+#
+# The commands above are unchanged. Extra arguments, or MODEL / QUANT / FITQ=1 /
+# DERISKED=1 / NANO_TP2=1 already exported in the shell, select another variant.
+# TP and NC_LOCAL_P2P on their own do not. scripts/local.sh still supplies hosts
+# after the variant is chosen; it does not change a bare ./start.sh.
+#
+#   ./start.sh nano --tp 2                         Nano, 2 Sparks
+#   ./start.sh flash                               Preview full weights, 4 Sparks
+#   ./start.sh flash --quant fitq                  Preview FITQ-2 3.5 bpw, 2 Sparks
+#   ./start.sh flash --quant fitq --tp 4           Preview FITQ-2 3.5 bpw, 4 Sparks
+#   ./start.sh flash --quant derisked              Derisked full weights, 4 Sparks
+#   ./start.sh flash --quant derisked-fitq         Mia Derisked FITQ-2 3.5 bpw, 2 Sparks
+#   MODEL_DIR=... ./start.sh flash --quant fitq    3.4 bpw no-zeros pack (ragged layout is detected)
+#   ./start.sh flash --quant fitq --local-p2p      FITQ on 2 GPUs in one machine
+#
+# Same choices as environment variables: MODEL, QUANT, TP (with a variant),
+# NANO_TP2=1, FITQ=1, DERISKED=1, NC_LOCAL_P2P=1 (with Flash).
+# status, restart, download, and nfs-setup are forwarded to the selected path.
+# For the measured 2×96 GiB 3.4 bpw stand add NC_KV_POOL_PAGES=4534 and
+# NC_FITQ2_RAGGED_M128=1. Full ~241 GiB weights are rejected at TP=2.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+# shellcheck source=scripts/launch.sh
+source "${ROOT}/scripts/launch.sh"
 
 usage() {
   awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
@@ -114,6 +136,67 @@ if metrics_raw:
         print(f"metric: up={int(m.get('nemochonk_up', 0))} running={int(m.get('vllm:num_requests_running', 0))} waiting={int(m.get('vllm:num_requests_waiting', 0))} kv_util={m['vllm:gpu_cache_usage_perc']*100:.1f}%")
 PY
 }
+
+run_variant() {
+  if [[ "${NC_LAUNCH_PRINT:-0}" == "1" ]]; then
+    printf 'impl=%s action=%s model=%s quant=%s tp=%s local=%s nano=%s quant_env=%s\n' \
+      "${NC_IMPL}" "${NC_ACTION}" "${NC_MODEL}" "${NC_QUANT}" "${NC_TP}" \
+      "${NC_LOCAL_P2P:-0}" "${NANO_TP2:-0}" "${QUANT:-}"
+    exit 0
+  fi
+  case "${NC_ACTION}" in
+    help)
+      usage
+      exit 0
+      ;;
+  esac
+  case "${NC_IMPL}" in
+    single|local)
+      case "${NC_ACTION}" in
+        status)
+          show_status
+          exit $?
+          ;;
+        banner)
+          # shellcheck source=scripts/config.sh
+          source "${ROOT}/scripts/config.sh"
+          # shellcheck source=scripts/banner.sh
+          source "${ROOT}/scripts/banner.sh"
+          resolve_model_dir
+          print_banner
+          exit 0
+          ;;
+        start|restart)
+          exec "${ROOT}/scripts/start.sh"
+          ;;
+        *)
+          printf '[start] %s is a cluster action. Example: ./start.sh flash %s\n' "${NC_ACTION}" "${NC_ACTION}" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    cluster)
+      if [[ "${NC_ACTION}" == "banner" ]]; then
+        printf '[start] banner is the single-GPU Nano launcher: ./start.sh banner\n' >&2
+        exit 1
+      fi
+      if [[ "${NC_ACTION}" == "start" ]]; then
+        exec "${ROOT}/start-flash-tp4.sh"
+      fi
+      exec "${ROOT}/start-flash-tp4.sh" "${NC_ACTION}"
+      ;;
+  esac
+}
+
+if nc_is_original_invocation "$@"; then
+  if [[ "${NC_LAUNCH_PRINT:-0}" == "1" ]]; then
+    printf 'impl=original\n'
+    exit 0
+  fi
+else
+  nc_resolve_launch "$@"
+  run_variant
+fi
 
 case "${1:-}" in
   -h|--help|help)

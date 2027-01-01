@@ -23,6 +23,12 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - Verified with `make test-host` (`4/4`) and `./build/test_kernels` (incl. Suites `62–70I`, `0 failures`, `0` register spills on new kernels).
 - **Tool-call text is no longer read as control tokens:** streamed tool-call arguments keep a literal `</s>` (it was deleted, so streamed and whole replies differed), legacy JSON calls whose arguments mention `[ARGS]` or `[THINK]` parse, and streamed calls and calls recovered from unclosed reasoning split only at the real `[ARGS]` / `[CALL_ID]` tokens, as `split_reply` does. `[ARGS]` typed out after a `[TOOL_CALLS]` token no longer starts a call. Control tokens that mark nothing are dropped from content, reasoning and arguments instead of being written out as text.
 
+## Unreleased — Unified start.sh
+
+### Added
+- **`./start.sh` selects every served variant without changing the original Nano command.** `./start.sh`, `restart`, `status`, `banner`, and `-h` still launch the single-GPU Nano path. Extra arguments or an already exported `MODEL`, `QUANT`, `FITQ=1`, `DERISKED=1`, or `NANO_TP2=1` select Nano TP=2, Flash full weights, Preview FITQ-2, Derisked full weights, or Mia's Derisked FITQ-2. `TP` and `NC_LOCAL_P2P` apply only after a variant is selected. Full ~241 GiB weights are rejected at TP=2. `--local-p2p` starts Flash FITQ on two GPUs in one machine.
+- **`./stop.sh` stops whichever variant is up.** The local engine (including a `--local-p2p` rank) is always stopped. Nano TP=2 and Flash are stopped when their container, HTTP unit, live pidfile, socket, or NFS sidecar is present. Both cluster stacks are stopped when both are up. `STOP_NFS=1` and `CLEAN_VOLUMES=1` still apply.
+
 ## Unreleased — NemoChonk-Nano TP=2 on 2× DGX Spark
 
 ### Added

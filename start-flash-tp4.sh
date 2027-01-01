@@ -11,8 +11,9 @@
 # Usage:
 #   ./start-flash-tp4.sh                    Start TP=4 lossless (default)
 #   ./start-flash-tp4.sh lossless           Same as above (explicit)
-#   ./start-flash-tp4.sh fitq               Start TP=4 FITQ-2 3.5 bpw (also: fitq2, 3.5bpw)
+#   ./start-flash-tp4.sh fitq               Start FITQ-2 3.5 bpw (TP=2 unless TP=4)
 #   ./start-flash-tp4.sh derisked           Start TP=4 Derisked checkpoint
+#   ./start-flash-tp4.sh derisked-fitq      Start TP=2 Mia Derisked FITQ-2 3.5 bpw
 #   ./start-flash-tp4.sh restart            Restart using selected quant/mode
 #   ./start-flash-tp4.sh status             Show NFS sidecar, download progress, ranks, /health
 #   ./start-flash-tp4.sh nfs-setup          Start/verify NFS-Ganesha + worker NFS volumes only
@@ -54,11 +55,16 @@ case "${1:-}" in
     export QUANT="derisked"
     shift
     ;;
+  derisked-fitq|derisked-fitq2)
+    export QUANT="derisked-fitq"
+    shift
+    ;;
   download)
     case "${2:-}" in
       lossless|mxfp4|fp4) export QUANT="lossless" ;;
       fitq|fitq2|3.5bpw|fitq2-3.5bpw) export QUANT="fitq" ;;
       derisked) export QUANT="derisked" ;;
+      derisked-fitq|derisked-fitq2) export QUANT="derisked-fitq" ;;
     esac
     ;;
 esac
