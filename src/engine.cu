@@ -3,6 +3,8 @@
 #include "nc_prefill_chunk.h"
 #include "nc_fitq2_knobs.h"
 #include "nc_weights.h"
+#include "nc_copy_draft.h"
+#include "nc_draft_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -16789,6 +16791,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_HIER_COPY");
             return e ? (std::atoi(e) != 0) : true; // Round 3 Bet 3.2: hierarchical {12,8,6,4,3} suffix copy
         }();
+        static const bool env_copy_draft_legacy =
+            copy_draft_legacy_enabled(std::getenv("NC_COPY_DRAFT_LEGACY"));
+        static const bool env_draft_policy_legacy =
+            draft_policy_legacy_enabled(std::getenv("NC_DRAFT_POLICY_LEGACY"));
         static const bool env_draft_temp_has_override = []() {
             return std::getenv("NC_DRAFT_TEMP_SCALE") != nullptr ||
                    std::getenv("NC_DRAFT_TEMP_D0") != nullptr ||
@@ -16840,14 +16846,25 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // FITQ2 TP=2/TP=4 calibrated unbiased proposal temperature (exact target distribution):
         // T>=0.85 uses 0.97 (avoids over-sharpening T=1.0 Prose/Code/C=4), T<0.85 uses 0.90 (optimal T=0.7 Code).
         const bool is_fitq2_tp4_dec_p = (tp_.world() == 4) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
-        auto compute_draft_temp = [&](float target_temp, int d) -> float {
-            float sc = env_draft_temp_d[std::min(DRAFT_PROP_STRIDE - 1, d)];
-            if ((is_fitq2_tp2_dec || is_fitq2_tp4_dec_p) && !env_draft_temp_has_override) {
-                sc = (target_temp >= 0.85f) ? 0.97f : 0.90f;
-            } else if (!is_flash_tp_srv && !env_draft_temp_has_override) {
-                sc = nt.draft_temp_scale;
-            }
-            return std::max(0.05f, target_temp * sc);
+        auto build_draft_policy = [&](float target_temp, float target_min_p, int d,
+                                      float nano_min_p, DraftDescriptorPath path) {
+            const int di = std::max(0, std::min(DRAFT_PROP_STRIDE - 1, d));
+            DraftPolicyInput in{};
+            in.target_temperature = target_temp;
+            in.target_min_p = target_min_p;
+            in.env_temperature_scale = env_draft_temp_d[di];
+            in.env_min_p = env_draft_minp_d[di];
+            in.nano_temperature_scale = nt.draft_temp_scale;
+            in.nano_min_p = nano_min_p;
+            in.has_temperature_override = env_draft_temp_has_override;
+            // The fused-conditional legacy is_fitq2_tp2_v6 predicate below is
+            // equivalent: both check for TP world size 2 and an FITQ2 LM head.
+            in.fitq2_tp2 = is_fitq2_tp2_dec;
+            in.fitq2_tp4 = is_fitq2_tp4_dec_p;
+            in.flash_tp = is_flash_tp_srv;
+            in.legacy = env_draft_policy_legacy;
+            in.path = path;
+            return make_draft_policy(in);
         };
         static const int env_fitq2_pca_kloc_raw = []() {
             const char* e = std::getenv("NC_FITQ2_PCA_KLOC");
@@ -16872,6 +16889,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<int> mtp_base_pos(B, 0);
         std::vector<bool> used_copy_draft(B, false);
         std::vector<int> copy_match_lens(B, 0);
+        std::vector<int> planned_copy_cooldown(B, 0);
+        std::vector<int> planned_copy_long_cooldown(B, 0);
         std::vector<bool> use_stochastic_spec(B, false);
         std::vector<LaneDepthInput> depth_in(B);
 
@@ -16880,6 +16899,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             auto& sess = *active[s];
             auto& st   = slots_[s];
             const auto& params = sess.req.params;
+            // Default anchored admission uses this pre-tick snapshot later; legacy keeps post-tick ordering.
+            planned_copy_cooldown[b] = sess.copy_cooldown;
+            planned_copy_long_cooldown[b] = sess.copy_long_cooldown;
 
             verify_window[b].fill(0);
             verify_window[b][0] = sess.cur_tok;
@@ -16915,15 +16937,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 bool allow_short = (sess.copy_cooldown == 0) && (copy_min_len <= 3);
                 bool allow_long  = (sess.copy_long_cooldown == 0);
                 if (max_mtp_k > 0 && allow_copy && kv_headroom > 0 && (allow_short || allow_long)) {
-                    ck = try_copy_draft_hierarchical(
-                        sess.req.prediction_ids, sess.pred_cursor,
-                        sess.committed_tokens, sess.cur_tok, kv_headroom,
-                        allow_short, allow_long, &verify_window[b][1], mlen, copy_min_len);
+                    if (env_copy_draft_legacy) {
+                        ck = try_copy_draft_hierarchical(
+                            sess.req.prediction_ids, sess.pred_cursor,
+                            sess.committed_tokens, sess.cur_tok, kv_headroom,
+                            allow_short, allow_long, &verify_window[b][1], mlen, copy_min_len);
+                    } else {
+                        ck = try_copy_draft_hierarchical_longest(
+                            sess.req.prediction_ids, sess.pred_cursor,
+                            sess.committed_tokens, sess.cur_tok, kv_headroom,
+                            allow_short, allow_long, &verify_window[b][1], mlen, copy_min_len);
+                    }
                     // Only extend copy-draft beyond max_mtp_k for high-confidence >=6-gram matches!
                     if (mlen < 6 && ck > max_mtp_k) ck = max_mtp_k;
                 }
-                if (sess.copy_cooldown > 0) sess.copy_cooldown--;
-                if (sess.copy_long_cooldown > 0) sess.copy_long_cooldown--;
+                sess.copy_cooldown = copy_cooldown_tick(sess.copy_cooldown);
+                sess.copy_long_cooldown = copy_cooldown_tick(sess.copy_long_cooldown);
             } else {
                 if (max_mtp_k > 0 && allow_copy && sess.copy_cooldown == 0 && kv_headroom > 0) {
                     ck = try_copy_draft_3gram(
@@ -16931,9 +16960,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         sess.committed_tokens, sess.cur_tok, std::min(max_mtp_k, kv_headroom),
                         &verify_window[b][1]);
                     mlen = (ck > 0) ? 3 : 0;
-                } else if (sess.copy_cooldown > 0) {
-                    sess.copy_cooldown--;
+                } else {
+                    sess.copy_cooldown = copy_cooldown_tick(sess.copy_cooldown);
                 }
+                // Default repairs the stuck anchored long state; legacy preserves main's branch behavior.
+                sess.copy_long_cooldown = copy_cooldown_tick_non_hierarchical_long(
+                    sess.copy_long_cooldown, env_copy_draft_legacy);
             }
             copy_match_lens[b] = mlen;
 
@@ -17355,15 +17387,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 DraftLaneDesc ddescs[5]{};
                 for (int d = 0; d < 5; ++d) {
-                    const float mp_env = env_draft_minp_d[std::min(DRAFT_PROP_STRIDE - 1, d)];
+                    const DraftPolicyValues policy = build_draft_policy(
+                        params0.temperature, params0.min_p, d, -1.0f,
+                        DraftDescriptorPath::FusedConditional);
                     ddescs[d].prop_slot    = d;
                     ddescs[d].out_win_idx  = d + 1;
                     ddescs[d].logical_lane = 0;
                     ddescs[d].draft_depth  = d;
-                    ddescs[d].temperature  = compute_draft_temp(params0.temperature, d);
-                    const float mp_cap = is_fitq2_tp2_v6 ? 0.01f : 0.002f;
-                    ddescs[d].min_p        = (mp_env >= 0.0f) ? mp_env
-                                             : ((params0.min_p > 0.0f) ? std::min(params0.min_p, mp_cap) : 0.002f);
+                    ddescs[d].temperature  = policy.temperature;
+                    ddescs[d].min_p        = policy.min_p;
                     ddescs[d].greedy       = 0;
                     ddescs[d].rng_key      = params0.seed;
                     ddescs[d].rng_step     = lane_rng_step[0];
@@ -17563,11 +17595,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     mcfg.copy_total_k[b] = used_copy_draft[b] ? used_k[b] : 0;
                     mcfg.greedy[b]       = (params.greedy || params.temperature <= 1e-6f) ? 1 : 0;
                     for (int d = 0; d < DRAFT_PROP_STRIDE; ++d) {
+                        const DraftPolicyValues policy = build_draft_policy(
+                            params.temperature, params.min_p, d, -1.0f,
+                            DraftDescriptorPath::FusedMulti);
                         mcfg.sw_ema[b][d]     = sess.sw_ema[d];
-                        mcfg.draft_temp[b][d] = compute_draft_temp(params.temperature, d);
-                        const float mp_cap_m = is_fitq2_tp2_dec ? 0.01f : 0.002f;
-                        mcfg.draft_minp[b][d] = (env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                                                : ((params.min_p > 0.0f) ? std::min(params.min_p, mp_cap_m) : 0.002f);
+                        mcfg.draft_temp[b][d] = policy.temperature;
+                        mcfg.draft_minp[b][d] = policy.min_p;
                     }
                     mcfg.target_temp[b]  = params.temperature;
                     mcfg.target_minp[b]  = params.min_p;
@@ -17631,14 +17664,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             cudaMemcpyDeviceToDevice, main_stream_));
                     }
                     auto make_desc = [&](int d_abs) -> DraftLaneDesc {
+                        const DraftPolicyValues policy = build_draft_policy(
+                            params0.temperature, params0.min_p, d_abs, -1.0f,
+                            DraftDescriptorPath::AdaptiveChain);
                         DraftLaneDesc dd{};
                         dd.prop_slot    = d_abs; // b=0
                         dd.out_win_idx  = d_abs + 1;
                         dd.logical_lane = 0;
                         dd.draft_depth  = d_abs;
-                        dd.temperature  = compute_draft_temp(params0.temperature, d_abs);
-                        dd.min_p        = (env_draft_minp_d[d_abs] >= 0.0f) ? env_draft_minp_d[d_abs]
-                                          : ((params0.min_p > 0.0f) ? std::min(params0.min_p, 0.002f) : 0.002f);
+                        dd.temperature  = policy.temperature;
+                        dd.min_p        = policy.min_p;
                         dd.greedy       = 0;
                         dd.rng_key      = params0.seed;
                         dd.rng_step     = lane_rng_step[0];
@@ -17707,13 +17742,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         int suf_mlen = 0;
                         int suf_k = 0;
                         if (env_v5_anchor_copy && env_stoch_copy && w2_h >= 0.35 && kv_hr >= 3) {
-                            const bool allow_s3 = (sess0.copy_cooldown == 0) && (w2_h >= 0.45);
-                            const bool allow_l4 = (sess0.copy_long_cooldown == 0);
+                            const int short_cooldown = copy_cooldown_for_anchored(
+                                planned_copy_cooldown[0], sess0.copy_cooldown, env_copy_draft_legacy);
+                            const int long_cooldown = copy_cooldown_for_anchored(
+                                planned_copy_long_cooldown[0], sess0.copy_long_cooldown, env_copy_draft_legacy);
+                            const bool allow_s3 = (short_cooldown == 0) && (w2_h >= 0.45);
+                            const bool allow_l4 = (long_cooldown == 0);
                             int max_suf = std::min(4, kv_hr - 2);
-                            suf_k = try_copy_draft_anchored(
-                                sess0.req.prediction_ids, sess0.pred_cursor,
-                                sess0.committed_tokens, sess0.cur_tok, tok0, tok1,
-                                max_suf, allow_s3, allow_l4, suf_toks, suf_mlen);
+                            if (env_copy_draft_legacy) {
+                                suf_k = try_copy_draft_anchored(
+                                    sess0.req.prediction_ids, sess0.pred_cursor,
+                                    sess0.committed_tokens, sess0.cur_tok, tok0, tok1,
+                                    max_suf, allow_s3, allow_l4, suf_toks, suf_mlen);
+                            } else {
+                                suf_k = try_copy_draft_anchored_longest(
+                                    sess0.req.prediction_ids, sess0.pred_cursor,
+                                    sess0.committed_tokens, sess0.cur_tok, tok0, tok1,
+                                    max_suf, allow_s3, allow_l4, suf_toks, suf_mlen);
+                            }
                             if (suf_k > 0 && suf_mlen >= 3) {
                                 const double p_cp = (suf_mlen >= 6) ? 0.84 : ((suf_mlen >= 4) ? 0.74 : 0.64);
                                 // j=1 saves 0.60 ms vs K=3 MTP (no 3rd MTP step!); j>=2 crosses R=4->5 cliff
@@ -17855,14 +17901,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             dd.out_win_idx  = b * Scratchpad::WIN_STRIDE + d + 1;
                             dd.logical_lane = b;
                             dd.draft_depth  = d;
-                            dd.temperature  = use_stochastic_spec[b]
-                                ? compute_draft_temp(params.temperature, d)
-                                : params.temperature;
-                            dd.min_p        = use_stochastic_spec[b]
-                                ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                                   : ((!is_flash_tp_srv && nt.draft_min_p >= 0.0f) ? nt.draft_min_p
-                                      : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f)))
-                                : params.min_p;
+                            const DraftPolicyValues policy = build_draft_policy(
+                                params.temperature, params.min_p, d,
+                                is_flash_tp_srv ? -1.0f : nt.draft_min_p,
+                                DraftDescriptorPath::Chain);
+                            dd.temperature  = use_stochastic_spec[b] ? policy.temperature : params.temperature;
+                            dd.min_p        = use_stochastic_spec[b] ? policy.min_p : params.min_p;
                             dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                             dd.rng_key      = params.seed;
                             dd.rng_step     = lane_rng_step[b];
@@ -17937,14 +17981,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         dd.out_win_idx  = b * Scratchpad::WIN_STRIDE + d + 1;
                         dd.logical_lane = b;
                         dd.draft_depth  = d;
-                        dd.temperature  = use_stochastic_spec[b]
-                            ? compute_draft_temp(params.temperature, d)
-                            : params.temperature;
-                        dd.min_p        = use_stochastic_spec[b]
-                            ? ((env_draft_minp_d[d] >= 0.0f) ? env_draft_minp_d[d]
-                               : ((!is_flash_tp_srv && nt.draft_min_p >= 0.0f) ? nt.draft_min_p
-                                  : ((params.min_p > 0.0f) ? std::min(params.min_p, 0.002f) : 0.002f)))
-                            : params.min_p;
+                        const DraftPolicyValues policy = build_draft_policy(
+                            params.temperature, params.min_p, d,
+                            is_flash_tp_srv ? -1.0f : nt.draft_min_p,
+                            DraftDescriptorPath::LegacyDepth);
+                        dd.temperature  = use_stochastic_spec[b] ? policy.temperature : params.temperature;
+                        dd.min_p        = use_stochastic_spec[b] ? policy.min_p : params.min_p;
                         dd.greedy       = use_stochastic_spec[b] ? 0 : 1;
                         dd.rng_key      = params.seed;
                         dd.rng_step     = lane_rng_step[b];
@@ -19264,25 +19306,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     copy_draft_accepted_total_.fetch_add(static_cast<uint64_t>(accepted), std::memory_order_relaxed);
                     if (env_hier_copy && copy_match_lens[b] >= 4) {
                         // Independent cooldown for high-confidence >=4-gram matches
-                        if (accepted == 0) {
-                            sess.copy_long_miss++;
-                            if (sess.copy_long_miss >= 2) {
-                                sess.copy_long_cooldown = 3;
-                                sess.copy_long_miss = 0;
-                            }
-                        } else {
-                            sess.copy_long_miss = 0;
-                        }
+                        copy_cooldown_record(sess.copy_long_miss, sess.copy_long_cooldown,
+                                             accepted > 0, true, env_copy_draft_legacy);
                     } else {
-                        if (accepted == 0) {
-                            sess.copy_miss_streak++;
-                            if (sess.copy_miss_streak >= 2) {
-                                sess.copy_cooldown = 4;
-                                sess.copy_miss_streak = 0;
-                            }
-                        } else {
-                            sess.copy_miss_streak = 0;
-                        }
+                        copy_cooldown_record(sess.copy_miss_streak, sess.copy_cooldown,
+                                             accepted > 0, false, env_copy_draft_legacy);
                     }
                 } else if (used_hybrid_copy[b]) {
                     // Round 5 Bet 2: Track prefix MTP sparse and suffix Dirac copy statistics strictly separately!
@@ -19329,15 +19357,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             sess.sw_ema[d] = 0.85f * sess.sw_ema[d] + 0.15f * (sess.sw_ema[d - 1] * cond_ratio);
                         }
                     }
-                    if (accepted >= g && cp_k > 0) {
-                        if (cp_acc == 0) {
-                            sess.copy_long_miss++;
-                            if (sess.copy_long_miss >= 2) {
-                                sess.copy_long_cooldown = 3;
-                                sess.copy_long_miss = 0;
-                            }
+                    if (hybrid_copy_result_ready(accepted, g, cp_k)) {
+                        // Default separates hybrid match classes; legacy retains its original long-state accounting.
+                        if (hybrid_copy_uses_long_cooldown(copy_match_lens[b], env_copy_draft_legacy)) {
+                            copy_cooldown_record(sess.copy_long_miss, sess.copy_long_cooldown,
+                                                 cp_acc > 0, true, env_copy_draft_legacy);
                         } else {
-                            sess.copy_long_miss = 0;
+                            copy_cooldown_record(sess.copy_miss_streak, sess.copy_cooldown,
+                                                 cp_acc > 0, false, env_copy_draft_legacy);
                         }
                     }
                 } else {
