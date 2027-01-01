@@ -535,8 +535,10 @@ struct FusedMultiSpecCfg {
     // Copy-aware fused-multi contract:
     //   copy_total_k[b] > 0 => pure-copy lane: g=0, total K=copy_total_k[b], rows 1..K are Dirac copy (prop_mode=1, k_sparse=0).
     //   copy_total_k[b] == 0 => GPU lane: g=total K chosen in graph, rows 1..K sparse GPU (prop_mode=2, k_sparse=K).
+    //   copy_total_k[b] == 0, k_min[b] == k_max[b] == 0, and b absent from gpu_lanes
+    //     => static K0 under the opt-in: one target/verify row (prop_mode=0, k_sparse=0), no GPU draft.
     // Hybrid prefixes are routed through the legacy path for B>=2.
-    int32_t copy_total_k[8];         // planned pure-copy total K (0 for GPU lanes)
+    int32_t copy_total_k[8];         // planned pure-copy total K (0 for GPU/static-K0 lanes)
     int32_t greedy[8];               // per-lane target greedy flag
     int32_t m_gpu;                   // number of compact GPU MTP lanes
     int32_t gpu_lanes[8];            // compact GPU row -> logical lane b
@@ -545,6 +547,7 @@ struct FusedMultiSpecCfg {
     uint8_t*        kv_cache[8];
     uint8_t*        idx_cache[8];
     const uint32_t* page_table[8];
+    int32_t allow_k0;                // 0 is legacy; 1 permits static K0/copy-only waves under the opt-in
 };
 
 struct FusedMultiSpecState {

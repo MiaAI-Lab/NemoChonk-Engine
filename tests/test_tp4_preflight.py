@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_SH = ROOT / "scripts" / "tp4_config.sh"
+CLUSTER_SH = ROOT / "scripts" / "tp4_cluster.sh"
 LAUNCHER = ROOT / "start-flash-tp4.sh"
 
 
@@ -139,6 +140,84 @@ def launcher_prefix():
         if lines[i].rstrip("\n") == 'case "${1:-}" in':
             return "".join(lines[:i])
     raise AssertionError("could not locate launcher subcommand dispatch in start-flash-tp4.sh")
+
+
+@unittest.skipIf(BASH is None, "Bash 4+ is required for these tests")
+class Tp4RankEnvForwardingTest(unittest.TestCase):
+    def _run_rank_env(self, env):
+        proc = subprocess.run(
+            [
+                BASH,
+                "-eu",
+                "-c",
+                '''
+source "${1}"
+TP=4
+MASTER_ADDR=192.0.2.10
+MASTER_PORT=29500
+NCCL_PORT=29501
+NCCL_CHANNELS=8
+TOPO=mesh
+NODE_HCAS[1]=mlx5_1
+NODE_DEV[1]=ibp1s0
+NODE_GID[1]=1
+NODE_HCAS[2]=mlx5_2
+NODE_DEV[2]=ibp2s0
+NODE_GID[2]=3
+tp4_rank_env 2
+printf '%s\\n' "${RANK_ENV[@]}"
+''',
+                "_",
+                str(CLUSTER_SH),
+            ],
+            env=env,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines) % 2, 0, proc.stdout)
+        pairs = list(zip(lines[::2], lines[1::2]))
+        self.assertTrue(all(flag == "-e" for flag, _ in pairs), pairs)
+        return dict(value.split("=", 1) for _, value in pairs)
+
+    def test_v7_multi_max_b_and_rank_specific_forwarding(self):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "NC_V7_MULTI_MAX_B": "8",
+            "NC_V7_MULTI_TP2_B78": "1",
+            "NC_V7_MULTI_FIXED_K": "4",
+            "NC_V7_MULTI_RCAP": "",
+            "NC_ALLOW_K0": "1",
+            "NC_FORCE_K0": "0",
+            "NC_DSA_PERSIST": "1",
+            "NC_DSA_NATIVE_FP8": "0",
+        }
+        forwarded = self._run_rank_env(env)
+        expected = {
+            "NC_TP_RANK": "2",
+            "NCCL_IB_HCA": "mlx5_2",
+            "NCCL_SOCKET_IFNAME": "ibp2s0",
+            "NCCL_IB_GID_INDEX": "3",
+            "NC_V7_MULTI_MAX_B": "8",
+            "NC_V7_MULTI_TP2_B78": "1",
+            "NC_V7_MULTI_FIXED_K": "4",
+            "NC_ALLOW_K0": "1",
+            "NC_FORCE_K0": "0",
+            "NC_DSA_PERSIST": "1",
+            "NC_DSA_NATIVE_FP8": "0",
+        }
+        for name, value in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(forwarded.get(name), value)
+        self.assertNotIn("NC_V7_MULTI_RCAP", forwarded)
+        self.assertNotIn("mlx5_1", forwarded.values())
+        self.assertNotIn("ibp1s0", forwarded.values())
+
+        env["NC_V7_MULTI_TP2_B78"] = "0"
+        forwarded = self._run_rank_env(env)
+        self.assertEqual(forwarded.get("NC_V7_MULTI_TP2_B78"), "0")
 
 
 @unittest.skipIf(BASH is None, "Bash 4+ is required for these tests")

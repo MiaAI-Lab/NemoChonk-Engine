@@ -20,6 +20,73 @@ inline constexpr int DIST_MAX_PAIRS_CAP = 32768;
 inline constexpr int MVP_GDP_RING_SLOTS = 8;
 inline constexpr int MVP_GDP_SPEC_MAX   = 6;
 
+inline int fused_tp2_multi_max_b(int env_max_b, bool enable_b78) {
+    if (env_max_b > 0) return std::max(1, std::min(FUSED_MULTI_MAX_B, env_max_b));
+    return enable_b78 ? 8 : 6;
+}
+
+inline bool fused_m_gpu_ok(int B, int m_gpu, bool allow_k0) {
+    return B >= 2 && B <= FUSED_MULTI_MAX_B && m_gpu >= 0 && m_gpu <= B &&
+           (allow_k0 || m_gpu >= 1);
+}
+
+inline bool fused_lane_contract_ok(int copy_k, int k_min, int k_max,
+                                   bool in_gpu_list, bool allow_k0, int gpu_k_cap) {
+    if (gpu_k_cap < 1 || gpu_k_cap > DRAFT_MAX_K ||
+        copy_k < 0 || copy_k > DRAFT_MAX_K) {
+        return false;
+    }
+    if (!allow_k0) {
+        if (copy_k > 0) return !in_gpu_list;
+        if (!in_gpu_list) return false;
+        const int km = std::max(0, std::min(gpu_k_cap, k_max));
+        return km >= 1;
+    }
+    if (copy_k > 0) return !in_gpu_list;
+    if (in_gpu_list) {
+        return k_min >= 1 && k_max >= k_min && k_max <= gpu_k_cap;
+    }
+    return k_min == 0 && k_max == 0;
+}
+
+// The copy-only/K0 graph policy and TP=2 calibration follow ArcFlash (Apache-2.0,
+// https://github.com/wojo/ArcFlash-Mistral5-4M-2x-Spark); this is a separate, reduced implementation,
+// not copied bit-identity evidence.
+// ArcFlash-derived starting coefficients only; pending NemoChonk GPU measurement.
+// These are opt-in cost-model starting points, not a throughput or bit-identity claim.
+// DSA context cost is deliberately excluded here and remains additive in the engine.
+struct FusedTp2B78Calibration {
+    float rho;
+    float cost_k2_ms;
+    float cost_k3_ms;
+    float cliff_16_ms;
+    double alloc_dense_ms;
+    double alloc_exp_ms;
+};
+
+inline bool fused_tp2_b78_calibration(int B, FusedTp2B78Calibration& cal) {
+    if (B != 7 && B != 8) return false;
+    cal.rho = (B == 7) ? 0.136f : 0.147f;
+    cal.cost_k2_ms = 2.60f;
+    cal.cost_k3_ms = 2.65f;
+    cal.cliff_16_ms = 6.5f;
+    cal.alloc_dense_ms = 20.0;
+    cal.alloc_exp_ms = 0.690;
+    return true;
+}
+
+template <typename PosAt>
+inline double multi_dsa_context_ms(int B, bool is_spark, PosAt pos_at) {
+    double long_ctx_k = 0.0;
+    for (int b = 0; b < B; ++b) {
+        const auto cur_pos = pos_at(b);
+        if (cur_pos > 2048) {
+            long_ctx_k += static_cast<double>(cur_pos - 2048) * 1e-3;
+        }
+    }
+    return long_ctx_k * (is_spark ? 0.008 : 0.001);
+}
+
 enum class CopyDraftKind : uint8_t {
     None = 0,
     Pure = 1,   // g=0, rows 1..k are Dirac copy
@@ -114,19 +181,28 @@ inline int plan_deep_copy_promotions(int B, DeepCopyPromoLane* lanes,
 }
 
 // Total fused trunk rows range: copy lanes have fixed total K; GPU lanes start at K=1 and may add
-// up to 2*K via d1/d2 plus one d3 K=4 promotion.
-inline int fused_r_min(int B, const int32_t* copy_total_k, int m_gpu) {
+// up to 2*K via d1/d2 plus one d3 K=4 promotion. Explicitly marked static K0 lanes use one row.
+inline int fused_r_min(int B, const int32_t* copy_total_k, int m_gpu,
+                       const int32_t* k_max = nullptr, bool allow_k0 = false) {
+    if (allow_k0 && !k_max) return -1;
     int r = 0;
     for (int b = 0; b < B; ++b) {
         if (copy_total_k && copy_total_k[b] > 0) r += copy_total_k[b] + 1;
+        else if (allow_k0 && k_max[b] == 0) r += 1; // marked static K0 => terminal row only
         else r += 2; // GPU lane baseline K=1 => 2 rows
     }
     (void)m_gpu;
     return r;
 }
 
-inline int fused_r_max_branch(int r_min, int m_gpu, int r_cap, bool allow_multi_k4 = true) {
-    return std::min({32, r_cap, r_min + 2 * m_gpu + (allow_multi_k4 ? 1 : 0)});
+inline int fused_r_max_branch(int r_min, int m_gpu, int r_cap, bool allow_multi_k4 = true,
+                              bool allow_k0 = false) {
+    if (!allow_k0) {
+        return std::min({32, r_cap, r_min + 2 * m_gpu + (allow_multi_k4 ? 1 : 0)});
+    }
+    if (m_gpu < 0) return 0;
+    const int k4_headroom = (allow_multi_k4 && m_gpu > 0) ? 1 : 0;
+    return std::min({32, r_cap, r_min + 2 * m_gpu + k4_headroom});
 }
 
 inline int fused_branch_count(int r_min, int r_max) {
@@ -150,6 +226,7 @@ struct FusedMultiGraphKeyInput {
     const int32_t* copy_total_k; // runtime-only, not folded into the key
     const int32_t* gpu_lanes;    // runtime-only, not folded into the key
     uint32_t greedy_mask;        // runtime-only, not folded into the key
+    bool     allow_k0;
 };
 
 inline uint64_t fused_multi_root_graph_key(const FusedMultiGraphKeyInput& in) {
@@ -165,14 +242,16 @@ inline uint64_t fused_multi_root_graph_key(const FusedMultiGraphKeyInput& in) {
     k |= static_cast<uint64_t>(in.allow_multi_k4 ? 1u : 0u) << 48;
     k |= static_cast<uint64_t>(in.use_draft ? 1u : 0u) << 49;
     k |= static_cast<uint64_t>(in.long_ctx ? 1u : 0u) << 50;
+    k |= static_cast<uint64_t>(in.allow_k0 ? 1u : 0u) << 51;
     return k;
 }
 
-inline uint64_t fused_trunk_graph_key(int B, int R, bool long_ctx) {
+inline uint64_t fused_trunk_graph_key(int B, int R, bool long_ctx, bool allow_k0 = false) {
     return (7ULL << 60) |
            static_cast<uint64_t>(B & 0xFF) |
            (static_cast<uint64_t>(R & 0xFF) << 8) |
-           (static_cast<uint64_t>(long_ctx ? 1u : 0u) << 16);
+           (static_cast<uint64_t>(long_ctx ? 1u : 0u) << 16) |
+           (static_cast<uint64_t>(allow_k0 ? 1u : 0u) << 17);
 }
 
 static_assert((4ULL << 60) != (5ULL << 60) && (5ULL << 60) != (6ULL << 60) &&
@@ -182,28 +261,87 @@ static_assert(TRUNK_MAX_ROWS <= 32 && DRAFT_MAX_K + 1 == TRUNK_MAX_ROWS,
 
 // Host fail-closed check of the device-written chosen total K array: copy lanes must keep their
 // fixed planned total K, GPU lanes must stay within the runtime GPU cap, and total R must hit a
-// captured trunk branch in [r_min, r_max].
+// captured trunk branch in [r_min, r_max]. Marked static K0 lanes emit only their terminal row.
 inline bool fused_chosen_contract_ok(int B, const int32_t* copy_total_k,
                                      const int32_t* chosen_total_k, int gpu_k_cap,
-                                     int r_min, int r_max) {
+                                     int r_min, int r_max,
+                                     const int32_t* k_max = nullptr, bool allow_k0 = false) {
+    if (!allow_k0) {
+        if (B < 2 || B > FUSED_MULTI_MAX_B || !copy_total_k || !chosen_total_k ||
+            gpu_k_cap < 1 || gpu_k_cap > DRAFT_MAX_K || r_min < 1 || r_max < r_min) {
+            return false;
+        }
+        int R = 0;
+        for (int b = 0; b < B; ++b) {
+            const int k = chosen_total_k[b];
+            const int ck = copy_total_k[b];
+            if (k < 1 || k > DRAFT_MAX_K || ck < 0 || ck > DRAFT_MAX_K) return false;
+            if (ck > 0) {
+                if (k != ck) return false;
+            } else if (k > gpu_k_cap) {
+                return false;
+            }
+            R += k + 1;
+        }
+        return R >= r_min && R <= r_max;
+    }
     if (B < 2 || B > FUSED_MULTI_MAX_B || !copy_total_k || !chosen_total_k ||
-        gpu_k_cap < 1 || gpu_k_cap > DRAFT_MAX_K || r_min < 1 || r_max < r_min) {
+        gpu_k_cap < 1 || gpu_k_cap > DRAFT_MAX_K ||
+        r_min < 1 || r_min > 32 || r_max < 1 || r_max > 32 || r_max < r_min ||
+        (allow_k0 && !k_max)) {
         return false;
     }
     int R = 0;
     for (int b = 0; b < B; ++b) {
         const int k = chosen_total_k[b];
         const int ck = copy_total_k[b];
-        if (k < 1 || k > DRAFT_MAX_K || ck < 0 || ck > DRAFT_MAX_K) return false;
+        if (k < 0 || k > DRAFT_MAX_K || ck < 0 || ck > DRAFT_MAX_K) return false;
+        if (ck == 0 && k_max && (k_max[b] < 0 || k_max[b] > DRAFT_MAX_K)) return false;
         if (ck > 0) {
             if (k != ck) return false;
-        } else if (k > gpu_k_cap) {
-            return false;
+        } else if (allow_k0 && k_max[b] == 0) {
+            if (k != 0) return false;
+        } else {
+            // Active GPU lanes never use K0, even when K0 is enabled for other lanes.
+            if (k < 1 || k > gpu_k_cap) return false;
+            if (k_max && k > k_max[b]) return false;
         }
         R += k + 1;
     }
-    return R >= r_min && R <= r_max;
+    if (R < 1 || R > 32 || R < r_min || R > r_max) return false;
+    return true;
 }
+
+#ifdef __CUDACC__
+#define NC_FUSED_MULTI_HD __host__ __device__
+#else
+#define NC_FUSED_MULTI_HD
+#endif
+
+// Pure descriptor layout shared by the host contract tests and the device finalizer.
+struct FusedMultiRowLayout {
+    int32_t prop_mode;
+    int32_t prop_slot;
+    int32_t draft_win_idx;
+};
+
+NC_FUSED_MULTI_HD inline FusedMultiRowLayout fused_multi_row_layout(
+    int b, int k, bool is_copy, int row_pos) {
+    FusedMultiRowLayout out{0, -1, -1};
+    if (k > 0 && row_pos >= 0 && row_pos < k) {
+        out.prop_mode = is_copy ? 1 : 2;
+        out.prop_slot = is_copy ? -1 : b * DRAFT_PROP_STRIDE + row_pos;
+        out.draft_win_idx = b * DRAFT_WIN_STRIDE + row_pos + 1;
+    }
+    return out;
+}
+
+NC_FUSED_MULTI_HD inline int fused_multi_lane_prop_mode(int k, bool is_copy) {
+    if (k <= 0) return 0;
+    return is_copy ? 1 : 2;
+}
+
+#undef NC_FUSED_MULTI_HD
 
 // Exact/worst-case sparse pair gate: only sparse-prefix GPU rows produce pairs; pure copy rows (k_sparse=0) do not.
 inline bool pair_gate_ok(int worst_sparse_lane_rows, int max_local_k, int cap) {
