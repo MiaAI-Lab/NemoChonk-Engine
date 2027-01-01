@@ -3,9 +3,13 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
+#include "nc_dsa_shared.h"
 #include "nc_types.h"
+#include "nc_dsa_split.h"
+#include "nc_dsa_shared_split.h"
 
 namespace nc {
 
@@ -992,6 +996,28 @@ struct SmqaLaneBatch {
     const uint32_t* page_table[MAX_LANES]; // nullptr (flat) OR device [table_stride] table (paged)
 };
 
+struct alignas(8) DsaLaneSplitPlan {
+    uint32_t owner_mask;       // bit l: 0 -> rank 0 owns lane l, 1 -> rank 1
+    int32_t  rank;             // local rank, 0 or 1
+    int32_t  valid;            // 1 only if scoring + AG may use owner path; otherwise replicated fallback
+    int32_t  num_lanes;        // validated active lane count
+    int32_t  total_rows;       // validated sum(rows), <= 32
+    int32_t  xfer_rows;        // max(count[0], count[1]); common padded wire rows
+    int32_t  count[2];         // valid compact rows owned by each rank
+    uint8_t  rows[2][SmqaLaneBatch::MAX_LANES]; // validated global row IDs 0..31
+};
+static_assert(sizeof(DsaLaneSplitPlan) == 96, "DsaLaneSplitPlan layout");
+static_assert(alignof(DsaLaneSplitPlan) == 8, "DsaLaneSplitPlan alignment");
+
+using DsaSharedSplitSlot = DsaSharedSplitPlan8<DsaLaneSplitPlan>;
+static_assert(sizeof(DsaSharedSplitSlot) == 4112, "combined DSA slot must be exactly 4,112 bytes");
+static_assert(alignof(DsaSharedSplitSlot) == 8, "combined DSA slot alignment");
+static_assert(offsetof(DsaSharedSplitSlot, shared) == 0, "combined shared offset");
+static_assert(offsetof(DsaSharedSplitSlot, split) == 3856, "combined split offset");
+static_assert(offsetof(DsaSharedSplitSlot, hints) == 3952, "combined hints offset");
+static_assert(DSA_SHARED8_DEFAULT_PAGE_TOKENS == KV_PAGE_TOKENS,
+              "dynamic DSA planning must use the physical KV page size");
+
 // Round 7 Frontier 1: Single-launch multi-layer COW physical page clone (9L Nano / 13L Flash)
 void launch_kv_idx_copy_page(
     uint8_t* kv_base,
@@ -1105,6 +1131,48 @@ struct DsaSharedPlan {
     DsaSharedSpan spans[MAX_SPANS];
 };
 
+static_assert(sizeof(DsaSharedPlan) == 4112, "legacy DSA slot must remain exactly 4,112 bytes");
+static_assert(sizeof(DsaSharedPlan8) <= sizeof(DsaSharedPlan),
+              "DsaSharedPlan8 must fit in the existing plan allocation");
+static_assert(alignof(DsaSharedPlan8) <= alignof(DsaSharedPlan),
+              "DsaSharedPlan8 must fit the existing plan alignment");
+static_assert(sizeof(DsaSharedSplitSlot) == sizeof(DsaSharedPlan),
+              "combined DSA slot must reuse the legacy allocation exactly");
+static_assert(alignof(DsaSharedSplitSlot) <= alignof(DsaSharedPlan),
+              "combined DSA slot must fit the legacy alignment");
+
+template <typename BasePlan>
+inline DsaSharedSplitSlot* dsa_shared_split_slot_ptr(BasePlan* base, int slot) {
+    static_assert(sizeof(BasePlan) >= sizeof(DsaSharedSplitSlot), "base slot too small for combined DSA plan");
+    static_assert(sizeof(BasePlan) % alignof(DsaSharedSplitSlot) == 0, "base slot stride misaligned");
+    return reinterpret_cast<DsaSharedSplitSlot*>(
+        reinterpret_cast<uint8_t*>(base) + static_cast<size_t>(slot) * sizeof(BasePlan));
+}
+
+
+void launch_dsa_lane_split_build(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok,
+    cudaStream_t stream);
+
+bool launch_dsa_lane_split_prepare(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    int dsa_n_heads, int lane_split_rank, int topk,
+    cudaStream_t stream);
+
+bool launch_dsa_shared_split_prepare(
+    const SmqaLaneBatch* d_batch,
+    DsaSharedSplitSlot* d_plan,
+    int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    int dsa_n_heads, int lane_split_rank, int topk,
+    cudaStream_t stream);
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -1117,7 +1185,12 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     cudaStream_t stream,
     int total_rows = 0,
     const DsaSharedPlan* d_shared_plan = nullptr,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4,
+    const DsaSharedPlan8* d_shared_plan8 = nullptr,
+    DsaLaneSplitPlan* d_lane_split = nullptr,
+    int lane_split_rank = -1,
+    bool plans_prebuilt = false,
+    bool shared_split_composed = false);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,

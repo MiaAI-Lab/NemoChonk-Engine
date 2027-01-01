@@ -420,6 +420,9 @@ NemoChonkEngine::~NemoChonkEngine() {
     if (pf_s3_last_pack_ev_) cudaEventDestroy(pf_s3_last_pack_ev_);
     if (dec_unpack_ev_) cudaEventDestroy(dec_unpack_ev_);
     if (dec_mix_ar_ev_) cudaEventDestroy(dec_mix_ar_ev_);
+    for (int i = 0; i < DSA_PLAN8_SLOTS; ++i) {
+        if (plan8_done_ev_[i]) cudaEventDestroy(plan8_done_ev_[i]);
+    }
     if (rdma_stream_) cudaStreamDestroy(rdma_stream_);
     if (moe_stream_) cudaStreamDestroy(moe_stream_);
     if (main_stream_) cudaStreamDestroy(main_stream_);
@@ -436,6 +439,11 @@ void NemoChonkEngine::allocate_scratchpads() {
 
     const auto& cfg = weights_.cfg;
     const int tp = weights_.rt.tp_world;
+    if (cfg.dsa_n_heads == 8 && (tp == 2 || tp == 4)) {
+        for (int i = 0; i < DSA_PLAN8_SLOTS; ++i) {
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&plan8_done_ev_[i], cudaEventDisableTiming));
+        }
+    }
     const int B  = weights_.rt.max_batch_tokens;
     const int D  = cfg.dim;
     const int V  = cfg.vocab_size;
@@ -780,6 +788,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.d_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc(sizeof(GdpRingLaneBatch)));
     // 7 SmqaLaneBatch slots: [0..3]=compact MTP d=0..3, [4]=Trunk verify, [5]=Graphed MTP catchup, [6]=B=1 MTP d=4.
     scratch_.d_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc(7ULL * sizeof(SmqaLaneBatch)));
+    // Five legacy-sized slots overlay shared8, compact split, and hints at zero additional bytes.
     scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(5ULL * sizeof(DsaSharedPlan)));
 
     auto alloc_host = [&](size_t bytes) -> void* {
@@ -808,6 +817,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.h_pin_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc_host(sizeof(GdpRingLaneBatch)));
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
     scratch_.h_pin_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc_host(7ULL * sizeof(SmqaLaneBatch)));
+    // The pinned plan8 slots reuse this allocation as well.
     scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(5ULL * sizeof(DsaSharedPlan)));
 
     // Round 9 W1B: Pre-allocated per-slot MTP/prev_chunk hidden buffers + 36 MiB private PrefillCursor wide_streams
@@ -7798,13 +7808,42 @@ void NemoChonkEngine::forward_trunk_range(
     }
 }
 
+void NemoChonkEngine::upload_dsa_shared_plan8_slot(
+    int slot, const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk, cudaStream_t stream)
+{
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
+    const int tp = weights_.rt.tp_world;
+    if (!env_dsa_shared || !paged_kv_enabled_ || weights_.cfg.dsa_n_heads != 8 ||
+        (tp != 2 && tp != 4) || slot < 0 || slot >= DSA_PLAN8_SLOTS ||
+        scratch_.d_dsa_shared_plan == nullptr || scratch_.h_pin_dsa_shared_plan == nullptr ||
+        plan8_done_ev_[slot] == nullptr) {
+        return;
+    }
+
+    // Index the shared 5-slot pool by sizeof(DsaSharedPlan) bytes so slot offsets match legacy paths.
+    // All callers must serialize uploads and graph launches on the same stream (main_stream_).
+    uint8_t* d_slot = reinterpret_cast<uint8_t*>(scratch_.d_dsa_shared_plan) +
+                      static_cast<size_t>(slot) * sizeof(DsaSharedPlan);
+    uint8_t* h_slot = reinterpret_cast<uint8_t*>(scratch_.h_pin_dsa_shared_plan) +
+                      static_cast<size_t>(slot) * sizeof(DsaSharedPlan);
+    if (plan8_ev_recorded_[slot]) {
+        NC_CUDA_CHECK(cudaEventSynchronize(plan8_done_ev_[slot]));
+        plan8_ev_recorded_[slot] = false;
+    }
+    DsaSharedPlan8 local_plan;
+    build_dsa_shared_plan8_host(sb, lane_slot_ids, topk, kv_pool_.slot_pages,
+                                true, true, KV_PAGE_TOKENS, local_plan);
+    std::memcpy(h_slot, &local_plan, sizeof(DsaSharedPlan8));
+    NC_CUDA_CHECK(cudaMemcpyAsync(d_slot, h_slot, sizeof(DsaSharedPlan8),
+                                  cudaMemcpyHostToDevice, stream));
+    NC_CUDA_CHECK(cudaEventRecord(plan8_done_ev_[slot], stream));
+    plan8_ev_recorded_[slot] = true;
+}
+
 void NemoChonkEngine::build_dsa_shared_plan(
     const SmqaLaneBatch& sb, const int* lane_slot_ids, int topk, DsaSharedPlan& out) const
 {
-    static const bool env_dsa_shared = []() {
-        const char* e = std::getenv("NC_DSA_SHARED_PREFIX");
-        return e ? (std::atoi(e) != 0) : true;
-    }();
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
     out.use_shared  = 0;
     out.num_spans   = 0;
     out.total_tiles = 0;
@@ -8078,11 +8117,48 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
     }
 }
 
+bool NemoChonkEngine::dsa_lane_split_requested(bool long_ctx)
+{
+    static const bool env_dsa_lane_split = []() {
+        const char* e = std::getenv("NC_DECODE_DSA_SPLIT_TP2");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    const auto& cfg = weights_.cfg;
+    return env_dsa_lane_split && tp_.world() == 2 &&
+        tp_.active() && tp_.rdma_active() && long_ctx &&
+        cfg.dsa_n_heads == 8 && cfg.dsa_topk == 2048;
+}
+
 void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
-    const SmqaLaneBatch* d_smqa_batch)
+    const SmqaLaneBatch* d_smqa_batch,
+    const DsaSharedPlan8* d_dsa_plan8,
+    DsaLaneSplitPlan* d_lane_split)
 {
+    const bool split_req = d_lane_split != nullptr && dsa_lane_split_requested(long_ctx) &&
+        num_lanes >= 2 && num_lanes <= 8 && total_rows >= 2 && total_rows <= 32 &&
+        max_rows >= 1 && max_rows <= 8;
     const auto& cfg = weights_.cfg;
+    DsaSharedSplitSlot* combined = d_dsa_plan8 != nullptr
+        ? reinterpret_cast<DsaSharedSplitSlot*>(const_cast<DsaSharedPlan8*>(d_dsa_plan8))
+        : nullptr;
+    DsaLaneSplitPlan* combined_split = combined != nullptr
+        ? reinterpret_cast<DsaLaneSplitPlan*>(
+              reinterpret_cast<uint8_t*>(combined) + offsetof(DsaSharedSplitSlot, split))
+        : nullptr;
+    const bool shared_split_composed = split_req && combined != nullptr &&
+        combined_split == d_lane_split && dsa_shared_split_compose_enabled();
+    if (long_ctx && split_req) {
+        if (shared_split_composed) {
+            launch_dsa_shared_split_prepare(
+                d_smqa_batch, combined, num_lanes, max_rows, total_rows, long_ctx,
+                cfg.dsa_n_heads, tp_.rank(), cfg.dsa_topk, main_stream_);
+        } else {
+            launch_dsa_lane_split_prepare(
+                d_smqa_batch, d_lane_split, num_lanes, max_rows, total_rows, long_ctx,
+                cfg.dsa_n_heads, tp_.rank(), cfg.dsa_topk, main_stream_);
+        }
+    }
     const int tp           = weights_.rt.tp_world;
     const int n_blocks     = static_cast<int>(weights_.blocks.size());
     const int gdp_h_loc    = cfg.local_gdp_heads(tp);
@@ -8225,7 +8301,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    split_ar1 ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || split_req) ? dec_unpack_ev_ : nullptr);
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -8285,7 +8361,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     scratch_.idx_q_fp8, scratch_.idx_weights,
                     d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
                     scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
-                    nullptr, cfg.dsa_n_heads);
+                    nullptr, cfg.dsa_n_heads, d_dsa_plan8,
+                    split_req ? d_lane_split : nullptr, split_req ? tp_.rank() : -1,
+                    /*plans_prebuilt=*/true, shared_split_composed);
+                if (split_req) {
+                    if (overlap_moe_rdma && shard_pre) {
+                        NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dec_unpack_ev_, 0));
+                    }
+                    launch_rdma_dsa_lane_topk_allgather(
+                        tp_.rdma_dev(), d_smqa_batch, d_lane_split,
+                        scratch_.idx_topk, cfg.dsa_topk, main_stream_);
+                }
             } else {
                 launch_dsa_indexer_cache_k_only_lanes_dev(
                     scratch_.idx_k_norm, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
@@ -8545,9 +8631,33 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 }
 
 void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
-    int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca)
+    int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch, bool use_pca,
+    const DsaSharedPlan8* d_dsa_plan8,
+    DsaLaneSplitPlan* d_lane_split)
 {
+    const bool split_req = d_lane_split != nullptr && dsa_lane_split_requested(long_ctx) &&
+        B_d >= 2 && B_d <= 8;
     const auto& cfg = weights_.cfg;
+    DsaSharedSplitSlot* combined = d_dsa_plan8 != nullptr
+        ? reinterpret_cast<DsaSharedSplitSlot*>(const_cast<DsaSharedPlan8*>(d_dsa_plan8))
+        : nullptr;
+    DsaLaneSplitPlan* combined_split = combined != nullptr
+        ? reinterpret_cast<DsaLaneSplitPlan*>(
+              reinterpret_cast<uint8_t*>(combined) + offsetof(DsaSharedSplitSlot, split))
+        : nullptr;
+    const bool shared_split_composed = split_req && combined != nullptr &&
+        combined_split == d_lane_split && dsa_shared_split_compose_enabled();
+    if (long_ctx && split_req) {
+        if (shared_split_composed) {
+            launch_dsa_shared_split_prepare(
+                d_smqa_batch, combined, B_d, 1, B_d, long_ctx,
+                cfg.dsa_n_heads, tp_.rank(), cfg.dsa_topk, main_stream_);
+        } else {
+            launch_dsa_lane_split_prepare(
+                d_smqa_batch, d_lane_split, B_d, 1, B_d, long_ctx,
+                cfg.dsa_n_heads, tp_.rank(), cfg.dsa_topk, main_stream_);
+        }
+    }
     const auto& mtp = weights_.mtp;
     const auto& smqa = mtp.smqa;
     const int tp         = weights_.rt.tp_world;
@@ -8613,7 +8723,9 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             run_routed_moe_pre_ar_sharded_post(mtp.moe, scratch_.normed_b, B_d, main_stream_);
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
-            run_routed_moe_pre_ar_sharded_finish(mtp.moe, B_d, moe_stream_);
+            run_routed_moe_pre_ar_sharded_finish(
+                mtp.moe, B_d, moe_stream_, false,
+                split_req ? dec_unpack_ev_ : nullptr);
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         } else {
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -8643,7 +8755,17 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             scratch_.idx_q_fp8, scratch_.idx_weights,
             d_smqa_batch, B_d, 1, cache_idx, true,
             scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
-            nullptr, cfg.dsa_n_heads);
+            nullptr, cfg.dsa_n_heads, d_dsa_plan8,
+            split_req ? d_lane_split : nullptr, split_req ? tp_.rank() : -1,
+            /*plans_prebuilt=*/true, shared_split_composed);
+        if (split_req) {
+            if (has_shortcut && ov_moe && shard_pre) {
+                NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dec_unpack_ev_, 0));
+            }
+            launch_rdma_dsa_lane_topk_allgather(
+                tp_.rdma_dev(), d_smqa_batch, d_lane_split,
+                scratch_.idx_topk, cfg.dsa_topk, main_stream_);
+        }
     } else {
         launch_dsa_indexer_cache_k_only_lanes_dev(
             scratch_.idx_k_norm, d_smqa_batch, B_d, 1, cache_idx, main_stream_);
@@ -8874,6 +8996,18 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + draft_depth, &msb,
                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
 
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
+    const int tp = weights_.rt.tp_world;
+    const bool use_plan8 = long_ctx && env_dsa_shared && paged_kv_enabled_ &&
+        cfg.dsa_n_heads == 8 && (tp == 2 || tp == 4) && B_d >= 2;
+    const DsaSharedPlan8* d_plan8 = use_plan8
+        ? dsa_plan8_slot_ptr(scratch_.d_dsa_shared_plan, draft_depth) : nullptr;
+    if (use_plan8) {
+        int plan_sids[SmqaLaneBatch::MAX_LANES];
+        for (int i = 0; i < B_d; ++i) plan_sids[i] = lanes[i].slot_id;
+        upload_dsa_shared_plan8_slot(draft_depth, msb, plan_sids, cfg.dsa_topk, main_stream_);
+    }
+
     // 2. Sync d_tokens & d_prev_hidden (ZERO RDMA broadcasts on D1/D2 when skip_bcast_* is true!)
     if (skip_bcast_tok) {
         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
@@ -8889,7 +9023,9 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
 
     // 3. Capture or replay unified 4-rank MTP + Draft Head + Distributed Sampling CUDA Graph!
     auto emit_body = [&]() {
-        emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + draft_depth, use_pca);
+        emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + draft_depth,
+                                      use_pca, d_plan8,
+                                      &dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, draft_depth)->split);
         if (use_pca) {
             // Round 3 P1: Sharded PCA-256 + Exact MXFP8 Rerank + 1-Hop Indexed Draft Gather!
             launch_pca_draft_dist_local(
@@ -9070,6 +9206,20 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                                   static_cast<size_t>(K_chain) * sizeof(SmqaLaneBatch),
                                   cudaMemcpyHostToDevice, main_stream_));
 
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
+    const int tp = weights_.rt.tp_world;
+    const bool use_plan8 = long_ctx && env_dsa_shared && paged_kv_enabled_ &&
+        cfg.dsa_n_heads == 8 && (tp == 2 || tp == 4) && B_d >= 2;
+    if (use_plan8) {
+        int plan_sids[SmqaLaneBatch::MAX_LANES];
+        for (int i = 0; i < B_d; ++i) plan_sids[i] = lanes[i].slot_id;
+        for (int d = 0; d < K_chain; ++d) {
+            const int d_abs = start_depth + d;
+            upload_dsa_shared_plan8_slot(d_abs, scratch_.h_pin_smqa_lane_batch[d_abs],
+                                         plan_sids, cfg.dsa_topk, main_stream_);
+        }
+    }
+
     // 2. Upload initial d=0 tokens ONLY when start_depth == 0 (continuations gather from d_verify_window!)
     if (start_depth == 0) {
         for (int i = 0; i < B_d; ++i) scratch_.h_pin_toks[i] = h_init_toks[i];
@@ -9118,7 +9268,11 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, B_d, main_stream_);
             }
-            emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + d_abs, use_pca);
+            const DsaSharedPlan8* d_plan8 = use_plan8
+                ? dsa_plan8_slot_ptr(scratch_.d_dsa_shared_plan, d_abs) : nullptr;
+            emit_mtp_dev_kernels_flash_tp(B_d, long_ctx, scratch_.d_smqa_lane_batch + d_abs,
+                                          use_pca, d_plan8,
+                                          &dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, d_abs)->split);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
             if (use_pca) {
                 launch_pca_draft_dist_local(
@@ -9358,11 +9512,28 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                                   &scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT],
                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
 
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
+    const int tp = weights_.rt.tp_world;
+    const bool use_plan8 = long_ctx && env_dsa_shared && paged_kv_enabled_ &&
+        cfg.dsa_n_heads == 8 && (tp == 2 || tp == 4) && B >= 2;
+    const DsaSharedPlan8* d_plan8 = use_plan8
+        ? dsa_plan8_slot_ptr(scratch_.d_dsa_shared_plan, Scratchpad::SMQA_TRUNK_SLOT)
+        : nullptr;
+    if (use_plan8) {
+        int plan_sids[SmqaLaneBatch::MAX_LANES];
+        for (int l = 0; l < B; ++l) plan_sids[l] = lanes[l].slot_id;
+        upload_dsa_shared_plan8_slot(Scratchpad::SMQA_TRUNK_SLOT, sb, plan_sids,
+                                     cfg.dsa_topk, main_stream_);
+    }
+
     auto emit_tv = [&]() {
         if (skip_bcast_tok) {
             launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
         }
-        emit_trunk_dev_kernels_flash_tp(B, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+        emit_trunk_dev_kernels_flash_tp(B, max_rows, total_rows, long_ctx,
+                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
+                                        d_plan8,
+                                        &dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, Scratchpad::SMQA_TRUNK_SLOT)->split);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, total_rows, main_stream_);
         if (all_greedy) {
             launch_rdma_sharded_argmax_f32(
@@ -10882,6 +11053,18 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 
 
     const auto& cfg = weights_.cfg;
+    const bool env_dsa_shared = dsa_shared_prefix_enabled();
+    const int tp = weights_.rt.tp_world;
+    const bool use_plan8 = long_ctx && env_dsa_shared && paged_kv_enabled_ &&
+        cfg.dsa_n_heads == 8 && (tp == 2 || tp == 4) && B >= 2;
+    static const bool env_dsa_lane_split = []() {
+        const char* e = std::getenv("NC_DECODE_DSA_SPLIT_TP2");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    const bool lane_split_req = env_dsa_lane_split && tp_.world() == 2 &&
+        tp_.active() && tp_.rdma_active() && long_ctx &&
+        cfg.dsa_n_heads == 8 && cfg.dsa_topk == 2048;
+    const bool compose_dsa = dsa_shared_split_compose_enabled() && lane_split_req && use_plan8;
     const auto& st0 = slots_[slot_ids[0]];
     const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * st0.max_seq_len;
     const int mtp_score_stride   = static_cast<int>((score_cap / B) & ~int64_t(15));
@@ -11020,6 +11203,15 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch, &msb0,
                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
+    const bool use_plan8_d0 = use_plan8 && m_gpu >= 2;
+    DsaSharedSplitSlot* combined_d0 = dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, 0);
+    const DsaSharedPlan8* d_plan8_d0 = use_plan8_d0 ? &combined_d0->shared : nullptr;
+    DsaLaneSplitPlan* d_split_d0 = lane_split_req ? &combined_d0->split : nullptr;
+    if (use_plan8_d0 && !compose_dsa) {
+        int gpu_plan_sids[SmqaLaneBatch::MAX_LANES];
+        for (int ai = 0; ai < m_gpu; ++ai) gpu_plan_sids[ai] = slot_ids[cfg_loc.gpu_lanes[ai]];
+        upload_dsa_shared_plan8_slot(0, msb0, gpu_plan_sids, cfg.dsa_topk, main_stream_);
+    }
 
     SmqaLaneBatch& tsb = scratch_.h_pin_smqa_lane_batch[Scratchpad::SMQA_TRUNK_SLOT];
     tsb.num_lanes  = B;
@@ -11077,6 +11269,11 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     }();
     const bool split_trunk = (env_split_cond_trunk_m || (tp_.world() == 4 && B > 4)) &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2 || tp_.world() == 4);
+    DsaSharedSplitSlot* combined_trunk = dsa_shared_split_slot_ptr(
+        scratch_.d_dsa_shared_plan, Scratchpad::SMQA_TRUNK_SLOT);
+    const DsaSharedPlan8* d_plan8_trunk = (use_plan8 && (split_trunk || compose_dsa))
+        ? &combined_trunk->shared : nullptr;
+    DsaLaneSplitPlan* d_split_trunk = lane_split_req ? &combined_trunk->split : nullptr;
     const LinearWeight& head = weights_.lm_head;
     const int cols_local = head.N;
     const int global_col_off = tp_.rank() * cols_local;
@@ -11089,7 +11286,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         // Every lane runs >=2 rows (K>=1), so max single-lane rows is min(TRUNK_MAX_ROWS, R - 2*(B-1)).
         const int trunk_max_rows = std::min(TRUNK_MAX_ROWS, std::max(2, R - 2 * (B - 1)));
         emit_trunk_dev_kernels_flash_tp(B, trunk_max_rows, R, long_ctx,
-                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
+                                        d_plan8_trunk, d_split_trunk);
         launch_linear_f32_out(scratch_.final_hidden, head, scratch_.logits_local_f32, R, main_stream_);
         launch_rdma_dist_global_max_f32(
             tp_.rdma_dev(), scratch_.logits_local_f32, R, cols_local,
@@ -11165,7 +11363,18 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
                     scratch_.d_tokens, m_act, main_stream_);
             }
-            emit_mtp_dev_kernels_flash_tp(m_act, long_ctx, scratch_.d_smqa_lane_batch + d_abs, /*use_pca=*/true);
+            DsaSharedSplitSlot* combined_wave = d_abs == 0
+                ? combined_d0
+                : dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, d_abs);
+            const DsaSharedPlan8* d_plan8_wave = d_abs == 0
+                ? d_plan8_d0
+                : ((compose_dsa && d_abs <= 2 && m_act >= 2) ? &combined_wave->shared : nullptr);
+            DsaLaneSplitPlan* d_split_wave = d_abs == 0
+                ? d_split_d0
+                : (lane_split_req ? &combined_wave->split : nullptr);
+            emit_mtp_dev_kernels_flash_tp(
+                m_act, long_ctx, scratch_.d_smqa_lane_batch + d_abs, /*use_pca=*/true,
+                d_plan8_wave, d_split_wave);
             DraftLaneDesc* d_dd = scratch_.d_draft_descs + d_abs * num_slots;
             launch_pca_draft_dist_local(
                 scratch_.mtp_hidden, m_act, weights_.pca_draft_head, weights_.lm_head,
@@ -11395,6 +11604,21 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             }
         }
         graph_lru_.touch(nc::GK_FUSED_TRUNK, tit->first);
+        if (use_plan8 && split_trunk && !compose_dsa) {
+            SmqaLaneBatch sb_plan = tsb;
+            int row0 = 0;
+            int max_rows = 0;
+            for (int b = 0; b < B; ++b) {
+                sb_plan.row0[b] = row0;
+                sb_plan.rows[b] = scratch_.h_pin_chosen_k[b] + 1;
+                row0 += sb_plan.rows[b];
+                max_rows = std::max(max_rows, sb_plan.rows[b]);
+            }
+            sb_plan.max_rows = max_rows;
+            sb_plan.total_rows = R;
+            upload_dsa_shared_plan8_slot(Scratchpad::SMQA_TRUNK_SLOT, sb_plan, slot_ids,
+                                         cfg.dsa_topk, main_stream_);
+        }
         NC_CUDA_CHECK(cudaGraphLaunch(tit->second, main_stream_));
     }
     return true;
@@ -11832,7 +12056,11 @@ void NemoChonkEngine::forward_trunk_lanes(
 
         if (!tp4_graph_dedup_warmed_ && total_rows >= 2) {
             // Warm up lazy MoE small-batch dedup scratch OUTSIDE capture on all 4 ranks in lockstep!
-            emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+            emit_trunk_dev_kernels_flash_tp(
+                num_lanes, max_rows, total_rows, long_ctx,
+                scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
+                nullptr,
+                &dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, Scratchpad::SMQA_TRUNK_SLOT)->split);
             tp4_graph_dedup_warmed_ = true;
         } else {
             uint64_t gkey = (static_cast<uint64_t>(num_lanes) << 24) |
@@ -11845,7 +12073,11 @@ void NemoChonkEngine::forward_trunk_lanes(
                 ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
-                emit_trunk_dev_kernels_flash_tp(num_lanes, max_rows, total_rows, long_ctx, scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT);
+                emit_trunk_dev_kernels_flash_tp(
+                    num_lanes, max_rows, total_rows, long_ctx,
+                    scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
+                    nullptr,
+                    &dsa_shared_split_slot_ptr(scratch_.d_dsa_shared_plan, Scratchpad::SMQA_TRUNK_SLOT)->split);
                 NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
                 cudaGraphExec_t exec = nullptr;
                 instantiate_fitq2_tp4_trunk_graph(graph, total_rows, &exec);
