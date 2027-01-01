@@ -35,6 +35,11 @@ void check_pass(const char* name, bool ok, double metric, const char* unit = "ma
     }
 }
 
+void check_skip(const char* name, const char* why) {
+    std::printf("  [SKIP] %-46s (%s)\n", name, why);
+}
+const char* const kNeedQmma = "needs block-scaled MMA, compute capability 10.0+";
+
 float bf16_round(float x) {
     return __bfloat162float(__float2bfloat16(x));
 }
@@ -2237,8 +2242,12 @@ void test_round2_decode_and_smqa(cudaStream_t stream) {
         int mm = launch_test_fp4_bf16_lut_parity(stream);
         check_pass("R2 Bet 1A Exhaustive 256x256 FP4->BF16 LUT+HMUL2 Parity", mm == 0, static_cast<double>(mm), "mismatches");
 
-        int qmm = launch_test_qmma_mxf8f4_impulse(stream);
-        check_pass("R2 Bet 1B QMMA.SF.16832 (E4M3xE2M1) 32-K Impulse Test", qmm == 0, static_cast<double>(qmm), "mismatches");
+        if (!qmma_hw_supported()) {
+            check_skip("R2 Bet 1B QMMA.SF.16832 impulse", kNeedQmma);
+        } else {
+            int qmm = launch_test_qmma_mxf8f4_impulse(stream);
+            check_pass("R2 Bet 1B QMMA.SF.16832 (E4M3xE2M1) 32-K Impulse Test", qmm == 0, static_cast<double>(qmm), "mismatches");
+        }
 
         // 5. R2 Lossless Calibrated Draft Proposal (T_d=0.92, min_p_d=0.008 vs Target T=1.0, min_p=0.005) Joint-Law Test!
         {
@@ -2528,8 +2537,12 @@ void test_round3_prefill_and_decode(cublasLtHandle_t lt, cudaStream_t stream) {
         }
         cudaFree(d_x_deq); cudaFree(d_x_sc_flat); cudaFree(d_y_deq);
         check_pass("R3 Bet 1A Bitwise BF16 Shadow Residency (M=1924,2049,4095)", shadow_bit_diffs == 0, shadow_bit_diffs, "bit_diffs");
-        check_pass("R3 Bet 1B cuBLASLt MXFP8 Exact-M Layout/Math Parity vs DeqX", all_lt_ok && worst_cos_deq > 0.99999 && worst_rel_l2_deq < 0.005, worst_rel_l2_deq, "worst_rel_l2");
-        check_pass("R3 Bet 1B cuBLASLt MXFP8 Exact-M vs BF16X Quant Parity", all_lt_ok && worst_cos_q > 0.9995 && worst_rel_l2_q < 0.035, worst_cos_q, "worst_cos");
+        if (!qmma_hw_supported()) {
+            check_skip("R3 Bet 1B cuBLASLt MXFP8 (2 checks)", "cuBLASLt VEC32_UE8M0 scaling needs compute capability 10.0+");
+        } else {
+            check_pass("R3 Bet 1B cuBLASLt MXFP8 Exact-M Layout/Math Parity vs DeqX", all_lt_ok && worst_cos_deq > 0.99999 && worst_rel_l2_deq < 0.005, worst_rel_l2_deq, "worst_rel_l2");
+            check_pass("R3 Bet 1B cuBLASLt MXFP8 Exact-M vs BF16X Quant Parity", all_lt_ok && worst_cos_q > 0.9995 && worst_rel_l2_q < 0.035, worst_cos_q, "worst_cos");
+        }
 
         // 2. Bet 1B Fused Producers Bitwise Parity (ClampedReLU2, WideWriteRMSNorm, GdpGatedRMSNorm)
         const int Mf = 263; // Non-multiple of 128 to exercise padded-row zero-fill!
@@ -17128,8 +17141,12 @@ int main(int argc, char** argv) {
         check_pass("67A: Stage B lane-native no-s_W + fused ReLU2 + slice (M=1..32, exc68+fb)", d67a == 0, static_cast<double>(d67a), "bit_diffs");
         int d67b = launch_test_r6_w1_2np_parity(stream);
         check_pass("67B: W1 n768_2np (2n/warp, gy=4,8,16,24,32, out+mask)", d67b == 0, static_cast<double>(d67b), "bit_diffs");
-        int d67c = launch_test_r6_qmma_ind_a_parity(stream);
-        check_pass("67C: QMMA W1 IND_A indirect A gather (BM=64,96, out+sc+mask)", d67c == 0, static_cast<double>(d67c), "bit_diffs");
+        if (!qmma_hw_supported()) {
+            check_skip("67C: QMMA W1 IND_A", kNeedQmma);
+        } else {
+            int d67c = launch_test_r6_qmma_ind_a_parity(stream);
+            check_pass("67C: QMMA W1 IND_A indirect A gather (BM=64,96, out+sc+mask)", d67c == 0, static_cast<double>(d67c), "bit_diffs");
+        }
         int d67d = launch_test_r6_gdp_scan_pipe_parity(stream);
         check_pass("67D: GDP WY scan cp.async pipe (89,856 B, multi-chunk out+SSM)", d67d == 0, static_cast<double>(d67d), "bit_diffs");
 
@@ -17284,8 +17301,12 @@ int main(int argc, char** argv) {
         std::printf("\n--- Suite 68: Round 7 Nano Optimization & TV=0 Invariance ---\n");
         int d68a = launch_test_r7_mx8_sb_254_parity(stream);
         check_pass("68A: Stage B mb[25]=254 + sc4 + !any_fb + row-batch invariance M=2,3,4,5,16,17,32 (exc=67,68,69)", d68a == 0, static_cast<double>(d68a), "bit_diffs");
-        int d68b = launch_test_r7_w2_bn128_parity(stream);
-        check_pass("68B: QMMA prefill W2 BN=128 vs BN=64 (BM=64,96, sparse+zero+odd_m+cohort_off)", d68b == 0, static_cast<double>(d68b), "bit_diffs");
+        if (!qmma_hw_supported()) {
+            check_skip("68B: QMMA prefill W2 BN=128", kNeedQmma);
+        } else {
+            int d68b = launch_test_r7_w2_bn128_parity(stream);
+            check_pass("68B: QMMA prefill W2 BN=128 vs BN=64 (BM=64,96, sparse+zero+odd_m+cohort_off)", d68b == 0, static_cast<double>(d68b), "bit_diffs");
+        }
 
         // 68C: Exact Rao-Blackwellized conditional overlap E[w_{j+1}] = w_j - D_j + wide-spread min_p=0.005 boundary TV=0!
         {
@@ -17434,8 +17455,12 @@ int main(int argc, char** argv) {
     {
         int d69a = launch_test_r8_w1_2np_parity(stream);
         check_pass("69A: W1 2np decoupled full-grid T=1,2,3 vs 1np (out + mask)", d69a == 0, static_cast<double>(d69a), "bit_diffs");
-        int d69b = launch_test_r8_w1_2x4_parity(stream);
-        check_pass("69B: QMMA prefill W1 2x4_int BM=96 vs 1x8 (IND_A=0,1; m_cnt=1,15,17,48,95,96)", d69b == 0, static_cast<double>(d69b), "bit_diffs");
+        if (!qmma_hw_supported()) {
+            check_skip("69B: QMMA prefill W1 2x4", kNeedQmma);
+        } else {
+            int d69b = launch_test_r8_w1_2x4_parity(stream);
+            check_pass("69B: QMMA prefill W1 2x4_int BM=96 vs 1x8 (IND_A=0,1; m_cnt=1,15,17,48,95,96)", d69b == 0, static_cast<double>(d69b), "bit_diffs");
+        }
         int d69c = launch_test_r8_dsa_dense_parity(stream);
         check_pass("69C: DSA dense 3-pass reg radix vs compact+certify (H=4, T=2K..12K)", d69c == 0, static_cast<double>(d69c), "diffs");
         int d69d = launch_test_r8_wide_mx8_parity(stream);
@@ -17660,8 +17685,12 @@ int main(int argc, char** argv) {
         }
         // 70H (R10): MoE prefill TRANS_SC + W2 fast128 (all-live m=96/37, sparse k_in, dead bk fallback, empty)
         {
-            int d70h = launch_test_r10_moe_pf_fast_parity(stream);
-            check_pass("70H: MoE prefill TRANS_SC + W2 fast128 bit-exact parity", d70h == 0, d70h, "bit_diffs");
+            if (!qmma_hw_supported()) {
+                check_skip("70H: QMMA prefill TRANS_SC + W2 fast128", kNeedQmma);
+            } else {
+                int d70h = launch_test_r10_moe_pf_fast_parity(stream);
+                check_pass("70H: MoE prefill TRANS_SC + W2 fast128 bit-exact parity", d70h == 0, d70h, "bit_diffs");
+            }
         }
         // 70I (R10, Astra §6): Exact small-vocab variable-depth block verification marginal preservation + copy R=17..20 caps
         {

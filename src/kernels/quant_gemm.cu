@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "nc_fp4_decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,8 +30,14 @@ namespace {
 // Native Blackwell (SM120/SM121) 1-instruction FP4x2 -> float2 hardware decode!
 // Emits `cvt.rn.f16x2.e2m1x2` — ZERO constant-cache LUT, ZERO warp serialization!
 __device__ __forceinline__ float2 decode_fp4x2_hw(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // The CUDA header falls back to ~55 instructions with a loop here; this is 5 (nc_fp4_decode.h).
+    const uint32_t h2 = fp4x2_to_half2_bits(byte);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
     __half2_raw h2r = __nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1);
     return __half22float2(*reinterpret_cast<__half2*>(&h2r));
+#endif
 }
 
 // Native Blackwell/Ada 1-instruction FP8 E4M3x2 -> float2 hardware decode (`cvt.rn.f16x2.e4m3x2`)

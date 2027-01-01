@@ -263,6 +263,7 @@ make -j$(nproc)
 # Or build for a single GPU target:
 make -j$(nproc) TARGET=spark     # DGX Spark (GB10, sm_121a)
 make -j$(nproc) TARGET=pro6000   # RTX PRO 6000 Blackwell (sm_120a)
+make -j$(nproc) TARGET=h100      # H100 / H200 (Hopper, sm_90a); not in the default build, no Track B prefill
 
 # Run host tests, then GPU numerical parity & microbenchmark suite (33/33 suites, < 200 MiB VRAM):
 make test

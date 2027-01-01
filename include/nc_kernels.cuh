@@ -1330,6 +1330,9 @@ void set_moe_prefill_allow_persist_l2(bool allow);
 // Model-profile default override for native Blackwell QMMA.SF.16832 MoE prefill (env NC_MOE_PREFILL_QMMA still overrides)
 void set_moe_prefill_qmma_default(bool enable);
 
+// True when the current GPU has the block-scaled MMA that Track B needs (compute capability 10.0 and above)
+bool qmma_hw_supported();
+
 // Strictly lossless Track A BF16 MoE persisting-L2 cohort rows default (0 = uncohorted, e.g. 3584 on Flash TP=4)
 void set_moe_prefill_track_a_cohort_default(int rows);
 

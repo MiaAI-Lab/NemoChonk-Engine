@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "nc_fp4_decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,8 +18,14 @@ namespace {
 
 // Native Blackwell (SM120/SM121) 1-instruction FP4x2 -> float2 hardware decode (`cvt.rn.f16x2.e2m1x2`)
 __device__ __forceinline__ float2 decode_fp4x2_hw(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // The CUDA header falls back to ~55 instructions with a loop here; this is 5 (nc_fp4_decode.h).
+    const uint32_t h2 = fp4x2_to_half2_bits(byte);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
     __half2_raw h2r = __nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1);
     return __half22float2(*reinterpret_cast<__half2*>(&h2r));
+#endif
 }
 
 __device__ __forceinline__ uint32_t decode_fp4x2_to_bf162_u32(uint8_t byte, float sc) {
@@ -110,6 +117,12 @@ __device__ __forceinline__ void mma_mxf8f4_m16n8k32(
 {
     static_assert(0 <= BA && BA < 4 && 0 <= BB && BB < 4, "BA/BB out of range");
     static_assert(0 <= TA && TA < 2 && 0 <= TB && TB < 4, "TA/TB out of range");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // Before compute capability 10.0 there is no mma with .block_scale. The host never picks Track B there
+    // (qmma_hw_supported()); if a kernel is started anyway, trap: a loud fault, never silent zeros.
+    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sfA; (void)sfB;
+    __trap();
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale."
         "scale_vec::1X.f32.e4m3.e2m1.f32.ue8m0 "
@@ -118,6 +131,7 @@ __device__ __forceinline__ void mma_mxf8f4_m16n8k32(
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(sfA), "n"(BA), "n"(TA), "r"(sfB), "n"(BB), "n"(TB));
+#endif
 }
 
 // Compute upward UE8M0 scale byte and inverse float scale (exact 2^-p) for E4M3 (max 448.0)
@@ -450,8 +464,13 @@ __global__ void moe_gather_latent_kernel_cutlass(
 
 // Fast 1-instruction FP4x2 -> FP16x2 (half2 packed in uint32_t) for low-register weight caching!
 __device__ __forceinline__ __half2 decode_fp4x2_h2_hw(uint8_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    const uint32_t h2 = fp4x2_to_half2_bits(packed);
+    return *reinterpret_cast<const __half2*>(&h2);
+#else
     __half2_raw h2r = __nv_cvt_fp4x2_to_halfraw2(packed, __NV_E2M1);
     return *reinterpret_cast<__half2*>(&h2r);
+#endif
 }
 
 // ============================================================================
@@ -4560,11 +4579,36 @@ __device__ __forceinline__ void ldmatrix_m16n16_x2_trans_b8(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr)
 {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // 8-bit ldmatrix needs compute capability 10.0+. Same result with byte loads (PTX ISA, figure
+    // "ldmatrix fragment layout for one 16x16 matrix with 8-bit elements", read transposed):
+    // lane L gives the address of source row L; lane (g = L >> 2, t = L & 3) receives, for j = 0..3,
+    //   r0.byte[j] = row[4t + j][g],      r1.byte[j] = row[4t + j][g + 8],
+    //   r2.byte[j] = row[16 + 4t + j][g], r3.byte[j] = row[16 + 4t + j][g + 8].
+    // Correct for any row addresses; slow (8 shuffles + 16 byte loads instead of 1 instruction).
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t col  = lane >> 2;
+    uint32_t out[4] = {0u, 0u, 0u, 0u};
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t row = __shfl_sync(0xffffffffu, smem_addr, m * 16 + ((lane & 3u) << 2) + j) + col;
+            uint32_t b_lo, b_hi;
+            asm volatile("ld.shared.u8 %0, [%1];"     : "=r"(b_lo) : "r"(row));
+            asm volatile("ld.shared.u8 %0, [%1 + 8];" : "=r"(b_hi) : "r"(row));
+            out[2 * m]     |= b_lo << (8 * j);
+            out[2 * m + 1] |= b_hi << (8 * j);
+        }
+    }
+    r0 = out[0]; r1 = out[1]; r2 = out[2]; r3 = out[3];
+#else
     asm volatile(
         "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
         : "r"(smem_addr)
     );
+#endif
 }
 
 // Decode T=1 sparse K-major W2 v3:
@@ -6659,6 +6703,9 @@ __global__ void test_w2_kmajor_impulse_kernel_cutlass(int32_t* mismatches) {
             }
 
             // 2. Verify Track B QMMA ldmatrix path
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+            (void)k_phys_qmma; (void)E2M1_MASK; // no block-scaled MMA: only the Track A half runs
+#else
             {
                 uint32_t r0, r1, r2, r3;
                 ldmatrix_m16n16_x2_trans_b8(r0, r1, r2, r3, &s_W[k_phys_qmma][0]);
@@ -6690,6 +6737,7 @@ __global__ void test_w2_kmajor_impulse_kernel_cutlass(int32_t* mismatches) {
                     }
                 }
             }
+#endif
             __syncwarp();
         }
     }
@@ -7305,6 +7353,29 @@ static int      g_moe_track_a_cohort_rows = 0;
 
 void set_moe_small_uniq_counter(int32_t* d_counter) {
     g_moe_small_uniq_counter = d_counter;
+}
+
+// True when the current GPU has mma.sync with .block_scale (compute capability 10.0 and above).
+bool qmma_hw_supported() {
+    static const bool ok = []() {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess &&
+               cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 10;
+    }();
+    return ok;
+}
+
+// Track B (QMMA) was asked for: allow it only where the hardware has it, else say so once and use strict Track A.
+static bool qmma_allowed_or_track_a(bool requested) {
+    if (!requested || qmma_hw_supported()) return requested;
+    static bool s_told = false;
+    if (!s_told) {
+        std::fprintf(stderr, "[moe] Track B prefill (block-scaled MMA) needs compute capability 10.0+; "
+                             "this GPU does not have it: using strict Track A (BF16).\n");
+        s_told = true;
+    }
+    return false;
 }
 
 void set_moe_w2_lean128_override(int mode) {
@@ -8381,7 +8452,8 @@ void launch_moe_mxfp4_latent(
             const char* e = std::getenv("NC_MOE_PREFILL_QMMA");
             return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
         }();
-        const bool env_moe_qmma = (env_moe_qmma_override >= 0) ? (env_moe_qmma_override != 0) : g_moe_qmma_default;
+        const bool env_moe_qmma = qmma_allowed_or_track_a(
+            (env_moe_qmma_override >= 0) ? (env_moe_qmma_override != 0) : g_moe_qmma_default);
         static const bool env_moe_compact = []() {
             const char* e = std::getenv("NC_MOE_TC_COMPACT");
             return e ? (std::atoi(e) != 0) : true; // Round 4 Bet 2B compact tile schedule
@@ -8971,6 +9043,7 @@ void launch_moe_mxfp4_prefill_v4_explicit(
     int w2_bn_override)
 {
     if (T <= 16) return;
+    qmma_mode = qmma_allowed_or_track_a(qmma_mode);
     if (!compact_tile) {
         // Legacy Round 3 baseline path (span grid with m_sub_grid dead CTAs) for clean A/B benchmarking!
         constexpr int TOP_K = 10;
