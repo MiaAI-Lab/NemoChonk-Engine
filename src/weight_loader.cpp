@@ -1,4 +1,5 @@
 #include "nc_weights.h"
+#include "nc_expert_slice.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
 #include "nc_weight_overlay.h"
@@ -2011,18 +2012,12 @@ bool load_moe_layer(
     //   s1_full [H_full, L/32] -> slice rows [rank*H_local .. (rank+1)*H_local) (contiguous!)
     //   w2_full [L, H_full/2]  -> slice cols [rank*(H_local/2) .. (rank+1)*(H_local/2)) per row of L
     //   s2_full [L, H_full/32] -> slice cols [rank*(H_local/32) .. (rank+1)*(H_local/32)) per row of L
+    // A checkpoint may hold a tensor already cut to this rank's slice. find_expert_slice() tells the two
+    // layouts apart per tensor: one set can hold cut target experts and whole drafter experts.
     const size_t W1_BYTES  = static_cast<size_t>(H_local) * (L / 2);
     const size_t S1_BYTES  = static_cast<size_t>(H_local) * (L / 32);
     const size_t W2_BYTES  = static_cast<size_t>(L) * (H_local / 2);
     const size_t S2_BYTES  = static_cast<size_t>(L) * (H_local / 32);
-    const size_t W1_ROW_OFF = static_cast<size_t>(rank) * W1_BYTES;
-    const size_t S1_ROW_OFF = static_cast<size_t>(rank) * S1_BYTES;
-    const size_t W2_FULL_ROW_B  = static_cast<size_t>(H_full / 2);
-    const size_t W2_LOCAL_ROW_B = static_cast<size_t>(H_local / 2);
-    const size_t W2_COL_OFF_B   = static_cast<size_t>(rank) * W2_LOCAL_ROW_B;
-    const size_t S2_FULL_ROW_B  = static_cast<size_t>(H_full / 32);
-    const size_t S2_LOCAL_ROW_B = static_cast<size_t>(H_local / 32);
-    const size_t S2_COL_OFF_B   = static_cast<size_t>(rank) * S2_LOCAL_ROW_B;
 
     const bool kmajor_eligible = ((L % 256) == 0) && ((H_local % 32) == 0) && (H_local <= 4096);
     static const bool env_w2_kmajor = []() {
@@ -2062,6 +2057,20 @@ bool load_moe_layer(
     }
 
     std::vector<const uint8_t*> w1_ptrs(E), s1_ptrs(E), w2_ptrs(E), s2_ptrs(E);
+    std::vector<ExpertSlice> w1_slices(E), s1_slices(E), w2_slices(E), s2_slices(E);
+    auto slice_of = [&](const std::string& name, const TensorView& tv, ExpertShape full, ExpertShape local,
+                        ExpertSlice& out) {
+        if (find_expert_slice(tv.shape, tv.data_size, full, local, rank, out)) return true;
+        std::string shape;
+        for (int64_t n : tv.shape) shape += (shape.empty() ? "" : ", ") + std::to_string(n);
+        std::fprintf(stderr,
+                     "[loader] Expert tensor %s has shape [%s] (%llu bytes); expected [%lld, %lld] (whole) or "
+                     "[%lld, %lld] (cut for one of %d ranks)\n",
+                     name.c_str(), shape.c_str(), static_cast<unsigned long long>(tv.data_size),
+                     static_cast<long long>(full.rows), static_cast<long long>(full.cols),
+                     static_cast<long long>(local.rows), static_cast<long long>(local.cols), tp);
+        return false;
+    };
     for (int e = 0; e < E; ++e) {
         std::string ep = pfx + ".experts." + std::to_string(e);
         const TensorView* w1 = arc.find(ep + ".w1.weight");
@@ -2076,6 +2085,11 @@ bool load_moe_layer(
         s1_ptrs[e] = arc.ptr(*s1);
         w2_ptrs[e] = arc.ptr(*w2);
         s2_ptrs[e] = arc.ptr(*s2);
+        if (!slice_of(ep + ".w1.weight",       *w1, {H_full, L / 2},  {H_local, L / 2},  w1_slices[e]) ||
+            !slice_of(ep + ".w1.weight_scale", *s1, {H_full, L / 32}, {H_local, L / 32}, s1_slices[e]) ||
+            !slice_of(ep + ".w2.weight",       *w2, {L, H_full / 2},  {L, H_local / 2},  w2_slices[e]) ||
+            !slice_of(ep + ".w2.weight_scale", *s2, {L, H_full / 32}, {L, H_local / 32}, s2_slices[e]))
+            return false;
     }
 
     constexpr int SLAB = 64; // Keeps transient host buffer <= 256 MiB even for Flash-422B!
@@ -2118,8 +2132,8 @@ bool load_moe_layer(
                 for (int i = ti; i < eb; i += n_threads) {
                     int e = e0 + i;
                     const uint8_t* s1_src = h_s1.data() + static_cast<size_t>(i) * S1_BYTES;
-                    std::memcpy(h_w1.data() + static_cast<size_t>(i) * W1_BYTES, w1_ptrs[e] + W1_ROW_OFF, W1_BYTES);
-                    std::memcpy(h_s1.data() + static_cast<size_t>(i) * S1_BYTES, s1_ptrs[e] + S1_ROW_OFF, S1_BYTES);
+                    copy_expert_slice(h_w1.data() + static_cast<size_t>(i) * W1_BYTES, w1_ptrs[e], w1_slices[e]);
+                    copy_expert_slice(h_s1.data() + static_cast<size_t>(i) * S1_BYTES, s1_ptrs[e], s1_slices[e]);
                     if (w1_sc2_ok.load(std::memory_order_relaxed)) {
                         uint64_t* dst_s1_2 = h_s1_2.data() + static_cast<size_t>(i) * W1_SC2_ELEMS;
                         for (int r = 0; r < H_local; ++r) {
@@ -2144,14 +2158,8 @@ bool load_moe_layer(
                         const uint8_t* w2_use = w2_ptrs[e];
                         const uint8_t* s2_use = s2_ptrs[e];
                         if (tp > 1) {
-                            for (int r = 0; r < L; ++r) {
-                                std::memcpy(tmp_w2.data() + static_cast<size_t>(r) * W2_LOCAL_ROW_B,
-                                            w2_ptrs[e] + static_cast<size_t>(r) * W2_FULL_ROW_B + W2_COL_OFF_B,
-                                            W2_LOCAL_ROW_B);
-                                std::memcpy(tmp_s2.data() + static_cast<size_t>(r) * S2_LOCAL_ROW_B,
-                                            s2_ptrs[e] + static_cast<size_t>(r) * S2_FULL_ROW_B + S2_COL_OFF_B,
-                                            S2_LOCAL_ROW_B);
-                            }
+                            copy_expert_slice(tmp_w2.data(), w2_ptrs[e], w2_slices[e]);
+                            copy_expert_slice(tmp_s2.data(), s2_ptrs[e], s2_slices[e]);
                             w2_use = tmp_w2.data();
                             s2_use = tmp_s2.data();
                         }
@@ -2187,19 +2195,8 @@ bool load_moe_layer(
                     } else {
                         uint8_t* dst_w2 = h_w2.data() + static_cast<size_t>(i) * W2_BYTES;
                         uint8_t* dst_s2 = h_s2.data() + static_cast<size_t>(i) * S2_BYTES;
-                        if (tp == 1) {
-                            std::memcpy(dst_w2, w2_ptrs[e], W2_BYTES);
-                            std::memcpy(dst_s2, s2_ptrs[e], S2_BYTES);
-                        } else {
-                            for (int r = 0; r < L; ++r) {
-                                std::memcpy(dst_w2 + static_cast<size_t>(r) * W2_LOCAL_ROW_B,
-                                            w2_ptrs[e] + static_cast<size_t>(r) * W2_FULL_ROW_B + W2_COL_OFF_B,
-                                            W2_LOCAL_ROW_B);
-                                std::memcpy(dst_s2 + static_cast<size_t>(r) * S2_LOCAL_ROW_B,
-                                            s2_ptrs[e] + static_cast<size_t>(r) * S2_FULL_ROW_B + S2_COL_OFF_B,
-                                            S2_LOCAL_ROW_B);
-                            }
-                        }
+                        copy_expert_slice(dst_w2, w2_ptrs[e], w2_slices[e]);
+                        copy_expert_slice(dst_s2, s2_ptrs[e], s2_slices[e]);
                     }
                 }
             });
