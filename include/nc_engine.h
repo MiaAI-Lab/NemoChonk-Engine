@@ -15,7 +15,7 @@
 #include "nc_config.h"
 #include "nc_graph_lru.h"
 #include "nc_kernels.cuh"
-#include "nc_nvme_prefix.h"
+#include "nc_nvme_idle.h"
 #include "nc_think_budget.h"
 #include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
@@ -558,13 +558,30 @@ private:
                              std::vector<int>& sent);
     bool nvme_collect_acks(const TpCmdHeader& hdr,
                            const nvme_prefix::Metadata& key,
-                           const std::vector<int>& sent);
+                           const std::vector<int>& sent,
+                           std::string* no = nullptr);
     void nvme_send_ack(const TpCmdHeader& hdr, bool success,
                        const nvme_prefix::Metadata& meta);
     void nvme_worker_check(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_worker_load(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_worker_save(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    bool nvme_exportable(const PrefixCheckpoint& e) const;
+    bool nvme_write_store_payload(const PrefixCheckpoint& src, const nvme_prefix::Snapshot& snapshot,
+                                  const nvme_prefix::Metadata& meta, const __nv_bfloat16* d_last_hidden,
+                                  cudaStream_t stream, std::vector<uint8_t>& canonical_hidden,
+                                  std::vector<uint8_t>& payload);
+    bool nvme_read_store_payload(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload,
+                                 nvme_prefix::Metadata& key, nvme_prefix::Snapshot& snapshot,
+                                 std::vector<uint32_t>& pages, std::vector<uint8_t>& canonical_hidden);
     bool nvme_load_file(int slot_idx, int target_idx, const nvme_prefix::LookupResult& hit);
+
+    // NC_NVME_PREFIX_IDLE_S: nvme_idle_ decides on rank 0, every rank runs its commands with nvme_store_on_rank.
+    void nvme_idle_start();
+    bool nvme_store_on_all_ranks(const nvme_prefix::RankCommand& cmd, std::string& no);
+    bool nvme_store_on_rank(const nvme_prefix::RankCommand& cmd);
+    void nvme_worker_store(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    void nvme_mark_prompt(int slot_idx, const std::vector<int>& prompt_ids, int cache_before_suffix,
+                          const std::vector<ImageSpanKey>& img_spans);
 
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 
@@ -584,6 +601,14 @@ private:
     nvme_prefix::Config nvme_config_{};
     std::unique_ptr<nvme_prefix::Cache> nvme_cache_;
     uint32_t nvme_transaction_ = 1;
+    std::unique_ptr<nvme_prefix::IdleStore> nvme_idle_; // Rank 0 only, while the scheduler runs.
+    struct NvmeStoring { // The conversation that this rank is storing in pieces.
+        nvme_prefix::Metadata meta;
+        int target = -1;
+        std::vector<uint8_t> canonical_hidden;
+        bool writing = false, failed = false;
+        std::chrono::steady_clock::time_point since;
+    } nvme_storing_;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;

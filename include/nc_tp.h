@@ -42,6 +42,7 @@ enum class TpOp : uint32_t {
     NVME_PREFIX_CHECK      = 24,
     NVME_PREFIX_LOAD       = 25,
     NVME_PREFIX_SAVE       = 26,
+    NVME_PREFIX_STORE      = 27, // c = nvme_prefix::RankOp
     SHUTDOWN               = 99
 };
 

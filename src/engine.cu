@@ -13156,7 +13156,7 @@ bool NemoChonkEngine::nvme_broadcast_send(
 
 bool NemoChonkEngine::nvme_collect_acks(
     const TpCmdHeader& hdr, const nvme_prefix::Metadata& key,
-    const std::vector<int>& sent)
+    const std::vector<int>& sent, std::string* no)
 {
     // Drain every ACK for every fully transmitted command before returning.
     // A transport failure on the current socket means that worker cannot ACK;
@@ -13164,13 +13164,13 @@ bool NemoChonkEngine::nvme_collect_acks(
     bool all_ok = true;
     for (int rank : sent) {
         std::array<uint8_t, sizeof(NvmeAckWire)> raw{};
-        if (!tp_.recv_from_worker(rank, raw.data(), raw.size())) {
-            all_ok = false;
-            continue;
-        }
         NvmeAckWire ack{};
-        std::memcpy(&ack, raw.data(), sizeof(ack));
-        if (!nvme_ack_compatible(ack, hdr, rank, key) || ack.status != 0) all_ok = false;
+        const bool received = tp_.recv_from_worker(rank, raw.data(), raw.size());
+        if (received) std::memcpy(&ack, raw.data(), sizeof(ack));
+        if (!received || !nvme_ack_compatible(ack, hdr, rank, key) || ack.status != 0) {
+            all_ok = false;
+            if (no) *no += " " + std::to_string(rank);
+        }
     }
     return all_ok;
 }
@@ -13232,6 +13232,11 @@ bool NemoChonkEngine::nvme_check_prefix(
         nvme_prefix::hash_tokens(prefix_tokens) != m.token_seq_hash ||
         nvme_prefix::hash_image_spans(prefix_spans) != m.image_span_hash)
         { hit = {}; return false; }
+    if (nvme_idle_) {
+        if (nvme_idle_->usable(m)) return true;
+        hit = {};
+        return false;
+    }
 
     NvmeWireWriter writer;
     const NvmeMetadataWire wire = nvme_metadata_to_wire(m);
@@ -13503,17 +13508,7 @@ bool NemoChonkEngine::nvme_load_prefix(
         static_cast<uint64_t>(std::max(0, count_reclaimable_unprotected_pages(-1)));
     if (avail_pages < m.num_pages + 1ULL) return false;
 
-    int target = -1;
-    uint64_t oldest_lru = UINT64_MAX;
-    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
-        const auto& gp = global_prefixes_[static_cast<size_t>(i)];
-        const bool pinned = (gp.export_pin != 0) ||
-                            (i < static_cast<int>(prefix_pin_counts_.size()) &&
-                             prefix_pin_counts_[static_cast<size_t>(i)] > 0);
-        if (pinned) continue;
-        if (gp.len <= 0) { target = i; break; }
-        if (gp.lru_seq < oldest_lru) { oldest_lru = gp.lru_seq; target = i; }
-    }
+    const int target = nc::choose_load_place(build_prefix_evict_candidates());
     if (target < 0) return false;
     target_idx = target;
 
@@ -13551,11 +13546,14 @@ bool NemoChonkEngine::nvme_load_prefix(
     hdr.b = target;
     // All ranks read at the same time. The others are waited for also when this rank fails.
     std::vector<int> sent;
+    std::string no;
     const bool all_sent = serialized && nvme_broadcast_send(hdr, writer.data(), sent);
     const bool local_ok = all_sent && nvme_load_file(slot_idx, target, hit);
-    const bool acks_ok = nvme_collect_acks(hdr, m, sent);
+    if (!local_ok) no = " 0";
+    const bool acks_ok = nvme_collect_acks(hdr, m, sent, &no);
     if (!all_sent || !local_ok || !acks_ok) {
         nvme_rollback_load(slot_idx, target);
+        if (nvme_idle_) nvme_idle_->unreadable(m, no);
         target_idx = -1;
         return false;
     }
@@ -13571,6 +13569,8 @@ bool NemoChonkEngine::nvme_load_prefix(
     dst.pages = sp;
     for (uint32_t phys : dst.pages) kv_pool_.inc_ref(phys);
     dst.export_pin = 0;
+    if (nvme_idle_) nvme_idle_->loaded(slot_idx, target, nvme_prefix::Snapshot{
+        std::move(prefix_tokens), std::move(prefix_spans), m.num_pages, dst.mtp_valid}, hit);
     return true;
 }
 
@@ -13590,22 +13590,53 @@ bool NemoChonkEngine::nvme_load_file(int slot_idx, int target_idx, const nvme_pr
     return ok;
 }
 
+bool NemoChonkEngine::nvme_exportable(const PrefixCheckpoint& e) const {
+    if (e.len <= 0 || e.tokens.size() != static_cast<size_t>(e.len) ||
+        e.tokens.size() < nvme_config_.min_tokens || e.pages.empty() ||
+        e.numeric_mode_tag != prefill_numeric_mode_tag_) return false;
+    const uint64_t expected_pages =
+        (static_cast<uint64_t>(e.len) + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+    return e.pages.size() == expected_pages &&
+           nvme_config_.hidden_bytes == static_cast<uint64_t>(weights_.cfg.dim) * sizeof(__nv_bfloat16);
+}
+
+bool NemoChonkEngine::nvme_write_store_payload(
+    const PrefixCheckpoint& src, const nvme_prefix::Snapshot& snapshot,
+    const nvme_prefix::Metadata& meta, const __nv_bfloat16* d_last_hidden, cudaStream_t stream,
+    std::vector<uint8_t>& canonical_hidden, std::vector<uint8_t>& payload)
+{
+    canonical_hidden.resize(static_cast<size_t>(nvme_config_.hidden_bytes));
+    const cudaError_t copy_err = cudaMemcpyAsync(
+        canonical_hidden.data(), d_last_hidden, canonical_hidden.size(),
+        cudaMemcpyDeviceToHost, stream);
+    if (copy_err != cudaSuccess) { cudaGetLastError(); return false; }
+    const cudaError_t sync_err = cudaStreamSynchronize(stream);
+    if (sync_err != cudaSuccess) { cudaGetLastError(); return false; }
+
+    NvmeWireWriter writer;
+    bool serialized = writer.put(nvme_metadata_to_wire(meta));
+    for (int32_t tok : snapshot.tokens) serialized = serialized && writer.put(tok);
+    for (const auto& span : snapshot.image_spans) {
+        NvmeImageSpanWire wire{};
+        wire.start_pos = span.start_pos; wire.end_pos = span.end_pos;
+        wire.num_tokens = span.num_tokens; wire.hash = span.hash;
+        serialized = serialized && writer.put(wire);
+    }
+    for (uint32_t phys : src.pages) serialized = serialized && writer.put(phys);
+    serialized = serialized && writer.put_bytes(canonical_hidden.data(), canonical_hidden.size());
+    payload = writer.data();
+    return serialized;
+}
+
 void NemoChonkEngine::nvme_save_global_prefix(
     int slot_idx, int target_idx, const __nv_bfloat16* d_last_hidden,
     cudaStream_t stream)
 {
-    if (!nvme_cache_ || !paged_kv_enabled_ || !tp_.is_master() || !d_last_hidden ||
+    if (!nvme_cache_ || nvme_config_.idle_s || !paged_kv_enabled_ || !tp_.is_master() || !d_last_hidden ||
         slot_idx < 0 || slot_idx >= static_cast<int>(slots_.size()) ||
         target_idx < 0 || target_idx >= static_cast<int>(global_prefixes_.size())) return;
     auto& dst = global_prefixes_[target_idx];
-    if (dst.len <= 0 || dst.tokens.size() != static_cast<size_t>(dst.len) ||
-        dst.tokens.size() < nvme_config_.min_tokens || dst.pages.empty() ||
-        dst.numeric_mode_tag != prefill_numeric_mode_tag_) return;
-    const uint64_t expected_pages =
-        (static_cast<uint64_t>(dst.len) + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
-    if (dst.pages.size() != expected_pages ||
-        nvme_config_.hidden_bytes != static_cast<uint64_t>(weights_.cfg.dim) *
-                                      sizeof(__nv_bfloat16)) return;
+    if (!nvme_exportable(dst)) return;
 
     ++dst.export_pin;
     struct PinGuard {
@@ -13646,33 +13677,15 @@ void NemoChonkEngine::nvme_save_global_prefix(
                                           nvme_config_, KV_PAGE_TOKENS)) return;
     }
 
-    std::vector<uint8_t> canonical_hidden(static_cast<size_t>(nvme_config_.hidden_bytes));
-    const cudaError_t copy_err = cudaMemcpyAsync(
-        canonical_hidden.data(), d_last_hidden, canonical_hidden.size(),
-        cudaMemcpyDeviceToHost, stream);
-    if (copy_err != cudaSuccess) { cudaGetLastError(); return; }
-    const cudaError_t sync_err = cudaStreamSynchronize(stream);
-    if (sync_err != cudaSuccess) { cudaGetLastError(); return; }
-
-    NvmeWireWriter writer;
-    bool serialized = writer.put(nvme_metadata_to_wire(local_meta));
-    for (int32_t tok : snapshot.tokens) serialized = serialized && writer.put(tok);
-    for (const auto& span : snapshot.image_spans) {
-        NvmeImageSpanWire wire{};
-        wire.start_pos = span.start_pos; wire.end_pos = span.end_pos;
-        wire.num_tokens = span.num_tokens; wire.hash = span.hash;
-        serialized = serialized && writer.put(wire);
-    }
-    for (uint32_t phys : dst.pages) serialized = serialized && writer.put(phys);
-    serialized = serialized && writer.put_bytes(canonical_hidden.data(), canonical_hidden.size());
-    if (!serialized) return;
+    std::vector<uint8_t> canonical_hidden, payload;
+    if (!nvme_write_store_payload(dst, snapshot, local_meta, d_last_hidden, stream, canonical_hidden, payload)) return;
 
     TpCmdHeader hdr{};
     hdr.op = static_cast<uint32_t>(TpOp::NVME_PREFIX_SAVE);
     hdr.a = slot_idx;
     hdr.b = target_idx;
     std::vector<int> sent;
-    const bool all_sent = nvme_broadcast_send(hdr, writer.data(), sent);
+    const bool all_sent = nvme_broadcast_send(hdr, payload, sent);
 
     nvme_prefix::LookupResult saved{};
     bool local_valid = false;
@@ -13764,12 +13777,10 @@ void NemoChonkEngine::nvme_worker_load(
     nvme_send_ack(hdr, ok, ack_meta);
 }
 
-void NemoChonkEngine::nvme_worker_save(
-    const TpCmdHeader& hdr, const std::vector<uint8_t>& payload) {
-    nvme_prefix::Metadata key{};
-    nvme_prefix::Snapshot snapshot{};
-    std::vector<uint32_t> pages;
-    std::vector<uint8_t> canonical_hidden;
+bool NemoChonkEngine::nvme_read_store_payload(
+    const TpCmdHeader& hdr, const std::vector<uint8_t>& payload, nvme_prefix::Metadata& key,
+    nvme_prefix::Snapshot& snapshot, std::vector<uint32_t>& pages, std::vector<uint8_t>& canonical_hidden)
+{
     NvmeWireReader reader(payload.data(), payload.size());
     NvmeMetadataWire wire{};
     bool ok = reader.get(wire);
@@ -13825,6 +13836,16 @@ void NemoChonkEngine::nvme_worker_save(
              nvme_cache_ && hdr.a >= 0 && hdr.a < static_cast<int>(slots_.size()) &&
              hdr.b >= 0 && hdr.b < static_cast<int>(global_prefixes_.size());
     }
+    return ok;
+}
+
+void NemoChonkEngine::nvme_worker_save(
+    const TpCmdHeader& hdr, const std::vector<uint8_t>& payload) {
+    nvme_prefix::Metadata key{};
+    nvme_prefix::Snapshot snapshot{};
+    std::vector<uint32_t> pages;
+    std::vector<uint8_t> canonical_hidden;
+    bool ok = nvme_read_store_payload(hdr, payload, key, snapshot, pages, canonical_hidden);
 
     nvme_prefix::Metadata local_meta = key;
     local_meta.rank = nvme_config_.rank;
@@ -13856,7 +13877,136 @@ void NemoChonkEngine::nvme_worker_save(
         --global_prefixes_[hdr.b].export_pin;
 }
 
+void NemoChonkEngine::nvme_idle_start() {
+    if (!nvme_cache_ || !nvme_config_.idle_s || !tp_.is_master()) return;
+    nvme_idle_ = std::make_unique<nvme_prefix::IdleStore>(*nvme_cache_, nvme_config_,
+        [this](const nvme_prefix::RankCommand& cmd, std::string& no) { return nvme_store_on_all_ranks(cmd, no); },
+        [this](const std::string& line) {
+            std::printf("[nvme-prefix] Rank %d: %s\n", tp_.rank(), line.c_str());
+            std::fflush(stdout);
+        });
+    if (!nvme_idle_->start()) {
+        nvme_idle_.reset();
+        nvme_cache_.reset();
+    }
+}
+
+bool NemoChonkEngine::nvme_store_on_all_ranks(const nvme_prefix::RankCommand& cmd, std::string& no) {
+    TpCmdHeader hdr{};
+    hdr.op = static_cast<uint32_t>(TpOp::NVME_PREFIX_STORE);
+    hdr.c = static_cast<int32_t>(cmd.op);
+    std::vector<uint8_t> payload;
+    if (cmd.op == nvme_prefix::RankOp::Begin) {
+        hdr.b = cmd.place;
+        nvme_storing_ = {};
+        const bool known = cmd.text && cmd.place >= 0 && cmd.place < static_cast<int>(global_prefixes_.size());
+        const PrefixCheckpoint* src = known ? &global_prefixes_[cmd.place] : nullptr;
+        if (!src || !nvme_exportable(*src) || src->tokens != cmd.text->tokens || !src->last_hidden ||
+            !nvme_write_store_payload(*src, *cmd.text, cmd.key, src->last_hidden, main_stream_,
+                                      nvme_storing_.canonical_hidden, payload)) {
+            no = " 0";
+            return false; // Nothing was sent.
+        }
+        nvme_storing_.meta = cmd.key;
+        nvme_storing_.target = cmd.place;
+    } else {
+        NvmeWireWriter writer;
+        writer.put(nvme_metadata_to_wire(cmd.key));
+        if (cmd.op == nvme_prefix::RankOp::Write) writer.put(cmd.upto);
+        for (const auto& key : cmd.keys) writer.put(nvme_metadata_to_wire(key));
+        payload = writer.data();
+    }
+    std::vector<int> sent;
+    const bool all_sent = nvme_broadcast_send(hdr, payload, sent);
+    const bool local_ok = nvme_store_on_rank(cmd);
+    if (!local_ok) no = " 0";
+    const bool acks_ok = nvme_collect_acks(hdr, cmd.key, sent, &no);
+    return all_sent && local_ok && acks_ok;
+}
+
+bool NemoChonkEngine::nvme_store_on_rank(const nvme_prefix::RankCommand& cmd) {
+    using nvme_prefix::RankOp;
+    auto& st = nvme_storing_;
+    if (cmd.op == RankOp::Write && !st.writing) {
+        st.writing = true;
+        st.since = std::chrono::steady_clock::now();
+        std::printf("[nvme-prefix] Rank %d store begin: %llu tokens, %llu MB\n", tp_.rank(),
+                    static_cast<unsigned long long>(st.meta.num_tokens),
+                    static_cast<unsigned long long>(nvme_cache_ ? st.meta.payload_bytes / 1000000 : 0));
+        std::fflush(stdout);
+    }
+    bool ok = false;
+    try {
+        ok = nvme_cache_ && nvme_prefix::run_on_rank(*nvme_cache_, cmd,
+            [&](uint64_t offset, void* host_dst, size_t bytes) {
+                return nvme_save_stream_chunk(st.target, st.meta, offset, host_dst, bytes, st.canonical_hidden.data());
+            });
+    } catch (...) {} // Rank 0 must still collect the answers, and a worker must still give its own.
+    if (cmd.op == RankOp::Write && !ok) st.failed = true;
+    if (cmd.op == RankOp::Publish || cmd.op == RankOp::Abort) {
+        if (st.writing) {
+            const char* end = st.failed || (cmd.op == RankOp::Publish && !ok) ? "failed"
+                            : cmd.op == RankOp::Abort ? "cancelled" : "ok";
+            std::printf("[nvme-prefix] Rank %d store end: %s after %.2f s\n", tp_.rank(), end,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - st.since).count());
+            std::fflush(stdout);
+        }
+        st = {};
+    }
+    return ok;
+}
+
+void NemoChonkEngine::nvme_worker_store(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload) {
+    nvme_prefix::RankCommand cmd;
+    cmd.op = static_cast<nvme_prefix::RankOp>(hdr.c);
+    nvme_prefix::Snapshot text{};
+    bool ok = false;
+    if (cmd.op == nvme_prefix::RankOp::Begin) {
+        nvme_storing_ = {};
+        std::vector<uint32_t> pages;
+        ok = nvme_read_store_payload(hdr, payload, cmd.key, text, pages, nvme_storing_.canonical_hidden);
+        if (ok) {
+            cmd.text = &text;
+            nvme_storing_.meta = nvme_cache_->describe(text);
+            nvme_storing_.target = hdr.b;
+            ok = nvme_identity_matches_config(nvme_storing_.meta, nvme_config_) &&
+                 nvme_metadata_compatible(nvme_storing_.meta, cmd.key);
+            // As for NVME_PREFIX_SAVE. Rank 0 cancels the storing before it changes the entry or frees a page of it.
+            global_prefixes_[hdr.b].pages = std::move(pages);
+        }
+    } else {
+        NvmeWireReader reader(payload.data(), payload.size());
+        NvmeMetadataWire wire{};
+        ok = reader.get(wire);
+        cmd.key = nvme_metadata_from_wire(wire);
+        if (cmd.op == nvme_prefix::RankOp::Write) ok = ok && reader.get(cmd.upto);
+        while (ok && reader.remaining()) {
+            ok = reader.get(wire);
+            cmd.keys.push_back(nvme_metadata_from_wire(wire));
+        }
+    }
+    ok = ok && nvme_store_on_rank(cmd);
+    nvme_send_ack(hdr, ok, cmd.key);
+}
+
+// The prompt of a slot was read: marks its state without what the web server added only for this answer.
+void NemoChonkEngine::nvme_mark_prompt(int slot_idx, const std::vector<int>& prompt_ids, int cache_before_suffix,
+                                       const std::vector<ImageSpanKey>& img_spans) {
+    if (!nvme_idle_) return;
+    const size_t len = nvme_prefix::stored_prompt_len(prompt_ids.size(), cache_before_suffix, !img_spans.empty());
+    if (len < nvme_config_.min_tokens) return;
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        const auto& e = global_prefixes_[static_cast<size_t>(i)];
+        if (static_cast<size_t>(std::max(0, e.len)) != len || !nvme_exportable(e) || !(e.image_spans == img_spans) ||
+            !std::equal(e.tokens.begin(), e.tokens.end(), prompt_ids.begin())) continue;
+        nvme_prefix::Snapshot text{e.tokens, {}, e.pages.size(), e.mtp_valid};
+        if (nvme_convert_spans(e.image_spans, len, text.image_spans)) nvme_idle_->prompt_done(slot_idx, i, std::move(text));
+        return;
+    }
+}
+
 void NemoChonkEngine::clear_global_prefix_entry(PrefixCheckpoint& e) {
+    if (nvme_idle_) nvme_idle_->dropped(static_cast<int>(&e - global_prefixes_.data()));
     if (paged_kv_enabled_) {
         for (uint32_t phys : e.pages) {
             kv_pool_.dec_ref(phys);
@@ -13892,6 +14042,10 @@ std::vector<nc::PrefixEvictCandidate> NemoChonkEngine::build_prefix_evict_candid
         cands[static_cast<size_t>(i)] = nc::PrefixEvictCandidate{
             e.len, e.lru_seq, global_prefix_reclaimable_pages(e),
             pinned || (i == protected_idx)};
+        std::vector<nvme_prefix::ImageSpan> spans;
+        if (nvme_idle_ && e.len > 0 && nvme_convert_spans(e.image_spans, static_cast<uint64_t>(e.len), spans))
+            cands[static_cast<size_t>(i)].stored =
+                nvme_cache_->stored_in(e.tokens, spans, e.mtp_valid, /*or_longer=*/true).found;
     }
     return cands;
 }
@@ -14075,10 +14229,13 @@ void NemoChonkEngine::publish_global_prefix(
         }
     }
     if (target < 0) {
-        const auto cands = build_prefix_evict_candidates();
+        auto cands = build_prefix_evict_candidates();
         const int victim = nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/false);
         if (victim < 0) return;
-        const auto& v = global_prefixes_[static_cast<size_t>(victim)];
+        // Whether the new one is worth a place does not depend on what is stored.
+        for (auto& c : cands) c.stored = false;
+        const int least = nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/false);
+        const auto& v = global_prefixes_[static_cast<size_t>(least)];
         const uint64_t now_seq = std::max(lru_seq, v.lru_seq);
         if (nc::prefix_value_score(len, lru_seq, now_seq) <
             nc::prefix_value_score(v.len, v.lru_seq, now_seq)) {
@@ -16080,6 +16237,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 3, std::max(0, weights_.rt.mtp_steps));
     std::vector<std::unique_ptr<ActiveSession>> active(num_slots);
     uint64_t lru_clock = 1;
+    nvme_idle_start();
 
     auto update_kv_gauge = [&]() {
         if (paged_kv_enabled_) {
@@ -16191,6 +16349,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             kv_pool_.release_slot(s);
         }
         st.last_used_seq = lru_clock++;
+        if (nvme_idle_) nvme_idle_->finished(s, std::chrono::steady_clock::now());
 
         if (sess.prefill_done && sess.stats.decode_ms == 0.0) {
             auto td1 = std::chrono::steady_clock::now();
@@ -16235,9 +16394,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (n_active == 0 && pending_queue_.empty()) {
                 const auto t_idle0 = std::chrono::steady_clock::now();
                 mark_overhead(t_idle0);
-                queue_cv_.wait(lk, [&]() {
+                const auto woken = [&]() {
                     return stop_flag.load(std::memory_order_relaxed) || !pending_queue_.empty();
-                });
+                };
+                // An idle conversation may have to be stored without any further request.
+                const auto due = nvme_idle_ ? nvme_idle_->wait(std::chrono::steady_clock::now()) : std::nullopt;
+                if (due) queue_cv_.wait_for(lk, *due, woken);
+                else queue_cv_.wait(lk, woken);
                 mark_idle(t_idle0);
                 if (stop_flag.load(std::memory_order_relaxed)) break;
 
@@ -16472,6 +16635,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
 
+                if (nvme_idle_) {
+                    std::vector<nvme_prefix::ImageSpan> spans;
+                    if (nvme_convert_spans(sess->image_spans, sess->req.prompt_ids.size(), spans))
+                        nvme_idle_->use(chosen_slot, sess->req.prompt_ids, spans);
+                }
+
                 // Optional disk prefix admission when RAM had no hit or only a shorter
                 // partial hit (for example, a shared system prompt while a longer session
                 // snapshot sits on NVMe). Existing RAM pin stays intact until load succeeds.
@@ -16659,6 +16828,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         active_sessions_.store(cnt_active, std::memory_order_relaxed);
         update_kv_gauge();
+        if (nvme_idle_) nvme_idle_->step(std::chrono::steady_clock::now(), cnt_active > 0);
         if (cnt_active == 0) continue;
 
         // 2. Step A: Round 9 W1B Resumable VisionCursor + PrefillCursor + Packed Short Prefill!
@@ -17092,6 +17262,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 auto t1 = std::chrono::steady_clock::now();
                 sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                 sess.prefill_done = true;
+                nvme_mark_prompt(pf_slot, sess.req.prompt_ids, sess.req.cache_before_suffix, sess.image_spans);
                 sess.t_decode_start = t1;
 
                 sess.stats.generated_tokens = 1;
@@ -17419,6 +17590,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.cur_tok = h_sampled[l];
                     sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
                     sess.prefill_done = true;
+                    nvme_mark_prompt(s, sess.req.prompt_ids, sess.req.cache_before_suffix, sess.image_spans);
                     sess.t_decode_start = t1;
                     sess.stats.generated_tokens = 1;
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
@@ -20606,6 +20778,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     }
 
     for (int s = 0; s < num_slots; ++s) finish_session(s);
+    if (nvme_idle_) nvme_idle_->abort();
+    nvme_idle_.reset();
     add_us(gpu_overhead_us_total_, elapsed_us(t_chain, std::chrono::steady_clock::now()));
 }
 
@@ -20694,6 +20868,10 @@ void NemoChonkEngine::run_tp_worker_loop() {
             }
             case TpOp::NVME_PREFIX_SAVE: {
                 nvme_worker_save(hdr, payload);
+                break;
+            }
+            case TpOp::NVME_PREFIX_STORE: {
+                nvme_worker_store(hdr, payload);
                 break;
             }
             case TpOp::SAVE_PREFIX: {

@@ -54,6 +54,7 @@ struct PrefixEvictCandidate {
     uint64_t lru_seq = 0;
     int reclaimable_pages = 0;
     bool is_protected = false;
+    bool stored = false; // on the SSD (NC_NVME_PREFIX_IDLE_S), so dropping it costs only a load
 };
 
 inline int total_reclaimable_unprotected_pages(const std::vector<PrefixEvictCandidate>& cands) {
@@ -137,7 +138,8 @@ inline double prefix_eviction_score(int len, uint64_t lru_seq, uint64_t now_seq,
            static_cast<double>(std::max(1, reclaimable_pages));
 }
 
-// Returns victim index or -1. require_reclaimable_pages=true is used for page-pressure eviction;
+// Returns victim index or -1. Stored entries go before the others; the score decides within each group.
+// require_reclaimable_pages=true is used for page-pressure eviction;
 // false is used for metadata-slot replacement/publish comparison.
 inline int choose_prefix_eviction_victim(const std::vector<PrefixEvictCandidate>& cands,
                                          bool require_reclaimable_pages) {
@@ -155,7 +157,9 @@ inline int choose_prefix_eviction_victim(const std::vector<PrefixEvictCandidate>
         const double score = require_reclaimable_pages
             ? prefix_eviction_score(c.len, c.lru_seq, now_seq, c.reclaimable_pages)
             : prefix_value_score(c.len, c.lru_seq, now_seq);
-        if (victim < 0 || score < best_score ||
+        const bool victim_stored = victim >= 0 && cands[static_cast<size_t>(victim)].stored;
+        if (victim_stored && !c.stored) continue;
+        if (victim < 0 || victim_stored != c.stored || score < best_score ||
             (score == best_score && (c.lru_seq < best_lru ||
              (c.lru_seq == best_lru && i < victim)))) {
             victim = i;
@@ -164,6 +168,21 @@ inline int choose_prefix_eviction_victim(const std::vector<PrefixEvictCandidate>
         }
     }
     return victim;
+}
+
+// Place among the saved prefixes for one that is loaded from the SSD, or -1: an empty one, else a stored one, else any.
+// Of several the one unused for longest.
+inline int choose_load_place(const std::vector<PrefixEvictCandidate>& cands) {
+    int best = -1;
+    for (int i = 0; i < static_cast<int>(cands.size()); ++i) {
+        const auto& c = cands[static_cast<size_t>(i)];
+        if (c.is_protected) continue;
+        if (c.len <= 0) return i;
+        if (best < 0) { best = i; continue; }
+        const auto& b = cands[static_cast<size_t>(best)];
+        if (c.stored != b.stored ? c.stored : c.lru_seq < b.lru_seq) best = i;
+    }
+    return best;
 }
 
 // Roll back speculative page appends without mutating earlier committed entries.

@@ -67,7 +67,8 @@ MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 NVME_PREFIX_OBJ := $(BUILD_DIR)/nvme_prefix.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(BUILD_DIR)/test_nvme_prefix
+NVME_TESTS  := $(BUILD_DIR)/test_nvme_prefix $(BUILD_DIR)/test_nvme_idle
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(NVME_TESTS)
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
@@ -113,10 +114,10 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ) $(NVME_PREFIX_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_nvme_prefix: tests/test_nvme_prefix.cpp src/nvme_prefix.cpp include/nc_nvme_prefix.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -MMD -MP -MT $@ -MF $@.d tests/test_nvme_prefix.cpp src/nvme_prefix.cpp -o $@
+$(NVME_TESTS): $(BUILD_DIR)/%: tests/%.cpp src/nvme_prefix.cpp include/nc_nvme_prefix.h include/nc_nvme_idle.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -MMD -MP -MT $@ -MF $@.d $< src/nvme_prefix.cpp -o $@
 
-$(filter-out $(BUILD_DIR)/test_nvme_prefix,$(HOST_TESTS)): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+$(filter-out $(NVME_TESTS),$(HOST_TESTS)): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)

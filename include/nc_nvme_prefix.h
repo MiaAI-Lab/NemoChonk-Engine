@@ -40,6 +40,12 @@ struct Config {
     uint64_t conv_bytes = 0, ssm_bytes = 0;
     uint64_t hidden_bytes = DEFAULT_HIDDEN_BYTES;
     bool allow_milestones = false;           // NC_NVME_PREFIX_MILESTONES
+    // NC_NVME_PREFIX_IDLE_S: store a conversation once nobody has used it for this many seconds, see
+    // nc_nvme_idle.h. 0 stores at the end of every prompt and answer, and MILESTONES counts only then.
+    uint64_t idle_s = 0;
+    // NC_NVME_PREFIX_BUSY_MBPS: megabytes (10^6) per second and rank that IDLE_S stores while requests are
+    // running; 0 pauses it meanwhile. Without running requests there is no limit.
+    uint64_t busy_mbps = 64;
     bool test_inject_direct_einval = false; // Deterministic O_DIRECT fallback test hook.
     static Config from_env();
 };
@@ -135,6 +141,25 @@ public:
               LookupResult* saved = nullptr);
     bool load(const LookupResult& hit, const StreamReadCallback& copy_from_host);
     bool invalidate(const LookupResult& hit);
+
+    // For NC_NVME_PREFIX_IDLE_S. Nothing here deletes an old file to make room: rank 0 decides that for all ranks.
+    Metadata describe(const Snapshot& snapshot) const; // Key of its file; payload_bytes is 0 when there can be none.
+    bool begin_save(const Snapshot& snapshot); // Whether this rank can take the file; writes nothing yet.
+    bool write_save(uint64_t upto, const StreamWriteCallback& copy_to_host); // Payload up to this byte.
+    bool end_save(bool keep);                  // Publishes the complete file, or deletes the unfinished one.
+    // The file because of which `tokens` need not be stored: it lacks fewer than min_delta of them. With or_longer also
+    // one that has them all and fewer than min_delta more, such as that of the prompt for its last turn boundary.
+    LookupResult stored_in(const std::vector<int32_t>& tokens, const std::vector<ImageSpan>& spans,
+                           bool mtp_valid, bool or_longer = false) const;
+    // Notes with the file, also for the next start, that `snapshot` was not stored because of it.
+    void rely_on(const LookupResult& hit, const Snapshot& snapshot);
+    // Whether a conversation relies on the file that `snapshot` does not contain.
+    bool others_rely_on(const LookupResult& hit, const Snapshot& snapshot) const;
+    LookupResult over_limit(const Metadata& keep) const; // The file to delete next while there are more than max_bytes.
+    std::vector<Metadata> keys() const;
+    bool has(const Metadata& key) const;       // Like exact(), but does not count as a use.
+    bool drop(const Metadata& key);            // True when this rank does not have the file any more.
+    bool keep_only(const std::vector<Metadata>& keys);
     uint64_t direct_io_fallbacks() const;
     bool last_io_was_direct() const;
 private:

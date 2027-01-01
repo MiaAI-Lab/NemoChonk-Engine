@@ -12,6 +12,7 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
 #include <tuple>
 #include <unistd.h>
 #include <utility>
@@ -308,13 +309,40 @@ u64 gib(u64 n) {
     constexpr u64 G = 1ULL << 30;
     return n > UINT64_MAX / G ? UINT64_MAX : n * G;
 }
+// A conversation that was not stored because a file covers nearly all of it. Kept as an attribute of the file.
+struct Reliance {
+    u64 num_tokens = 0, token_hash = 0, span_hash = 0;
+    bool operator==(const Reliance& o) const {
+        return num_tokens == o.num_tokens && token_hash == o.token_hash && span_hash == o.span_hash;
+    }
+};
+constexpr const char* RELIANCE_ATTR = "user.ncprefix.reliances";
+constexpr size_t MAX_RELIANCES = 32; // A file with this many is never deleted for one conversation.
 struct Entry {
     Metadata meta;
     std::string path;
     std::vector<int32_t> tokens;
     std::vector<ImageSpan> spans;
     u64 bytes = 0, mtime = 0, lru = 0;
+    std::vector<Reliance> reliances;
 };
+bool spans_before(const std::vector<ImageSpan>& spans, u64 n, std::vector<ImageSpan>& out) {
+    out.clear();
+    for (const auto& s : spans) {
+        if (s.start_pos >= n) continue;
+        if (s.end_pos > n) return false;
+        out.push_back(s);
+    }
+    return true;
+}
+Reliance reliance_of(const std::vector<int32_t>& tokens, const std::vector<ImageSpan>& spans) {
+    return {tokens.size(), hash_tokens(tokens), hash_image_spans(spans)};
+}
+bool contains(const Snapshot& s, const Reliance& r) {
+    std::vector<ImageSpan> spans;
+    return r.num_tokens <= s.tokens.size() && spans_before(s.image_spans, r.num_tokens, spans) &&
+        reliance_of({s.tokens.begin(), s.tokens.begin() + static_cast<std::ptrdiff_t>(r.num_tokens)}, spans) == r;
+}
 } // namespace
 bool has_crc32_instruction() {
 #if defined(__aarch64__) && defined(__linux__)
@@ -397,6 +425,8 @@ Config Config::from_env() {
     c.min_tokens = env_u64("NC_NVME_PREFIX_MIN_LEN", 32768);
     c.min_delta = env_u64("NC_NVME_PREFIX_MIN_DELTA", 32768);
     c.allow_milestones = env_u64("NC_NVME_PREFIX_MILESTONES", 0) != 0;
+    c.idle_s = std::min<u64>(env_u64("NC_NVME_PREFIX_IDLE_S", 0), 1000000);
+    c.busy_mbps = std::min<u64>(env_u64("NC_NVME_PREFIX_BUSY_MBPS", 64), 1000000);
     return c;
 }
 struct Cache::Impl {
@@ -408,6 +438,18 @@ struct Cache::Impl {
     std::function<void(void*)> unpin;
     u64 total_bytes = 0, next_lru = 0, fallbacks = 0, tmp_seq = 0;
     bool initialized = false, last_direct = false;
+    struct Writer {
+        Metadata m;
+        std::vector<uint8_t> encoded;
+        std::string final_path;
+        bool direct = true;
+        Temp tmp;
+        Crc crc;
+        u64 pos = 0;
+        size_t chunk = 0;
+    };
+    Snapshot saving_text;
+    std::unique_ptr<Writer> saving; // The file between begin_save and end_save.
     explicit Impl(Config c) : cfg(std::move(c)) {}
     ~Impl() {
         for (size_t i = 0; i < bounce.size(); ++i) {
@@ -458,6 +500,9 @@ struct Cache::Impl {
         e.meta = m; e.path = (std::filesystem::path(cfg.directory) / name).string();
         e.bytes = static_cast<u64>(st.st_size);
         e.mtime = static_cast<u64>(st.st_mtim.tv_sec) * 1000000000ULL + st.st_mtim.tv_nsec;
+        e.reliances.resize(MAX_RELIANCES);
+        const ssize_t attr = fgetxattr(f.fd, RELIANCE_ATTR, e.reliances.data(), MAX_RELIANCES * sizeof(Reliance));
+        e.reliances.resize(attr > 0 ? static_cast<size_t>(attr) / sizeof(Reliance) : 0);
         entries[name] = std::move(e);
         total_bytes += static_cast<u64>(st.st_size);
         return true;
@@ -485,49 +530,53 @@ struct Cache::Impl {
         initialized = total_bytes <= cfg.max_bytes;
         return initialized;
     }
-    Attempt save_attempt(const Metadata& m, const std::vector<uint8_t>& encoded,
-                         const StreamWriteCallback& cb, const std::string& final_path, bool direct) {
-        if (direct && cfg.test_inject_direct_einval) return Attempt::DirectEinval;
-        Temp tmp;
-        tmp.path = final_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++tmp_seq);
-        tmp.fd.fd = open(tmp.path.c_str(), O_CREAT | O_EXCL | O_WRONLY | (direct ? O_DIRECT : 0), 0600);
-        if (tmp.fd.fd < 0) return io_error(direct);
-        Crc crc;
-        u64 pos = 0;
-        size_t chunk = 0;
-        while (pos < m.payload_bytes) {
-            size_t valid = static_cast<size_t>(std::min<u64>(CHUNK, m.payload_bytes - pos));
-            size_t io = direct ? (valid + HEADER_BYTES - 1) & ~(HEADER_BYTES - 1) : valid;
-            auto* b = static_cast<uint8_t*>(bounce[chunk++ & 1]);
-            std::memset(b, 0, io);
+    Attempt open_tmp(Writer& w) {
+        if (w.direct && cfg.test_inject_direct_einval) return Attempt::DirectEinval;
+        w.tmp.path = w.final_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++tmp_seq);
+        w.tmp.fd.fd = open(w.tmp.path.c_str(), O_CREAT | O_EXCL | O_WRONLY | (w.direct ? O_DIRECT : 0), 0600);
+        return w.tmp.fd.fd < 0 ? io_error(w.direct) : Attempt::Ok;
+    }
+    // upto is a multiple of HEADER_BYTES or the end of the payload.
+    Attempt write_payload(Writer& w, u64 upto, const StreamWriteCallback& cb) {
+        while (w.pos < upto) {
+            size_t valid = static_cast<size_t>(std::min<u64>(CHUNK, upto - w.pos));
+            size_t io = w.direct ? (valid + HEADER_BYTES - 1) & ~(HEADER_BYTES - 1) : valid;
+            auto* b = static_cast<uint8_t*>(bounce[w.chunk++ & 1]);
+            std::memset(b + valid, 0, io - valid);
             size_t done = 0;
             while (done < valid) {
-                u64 at = pos + done;
+                u64 at = w.pos + done;
                 size_t n = valid - done;
-                if (at < m.stream_payload_offset) {
-                    n = static_cast<size_t>(std::min<u64>(n, m.stream_payload_offset - at));
-                    std::memcpy(b + done, encoded.data() + at, n);
+                if (at < w.m.stream_payload_offset) {
+                    n = static_cast<size_t>(std::min<u64>(n, w.m.stream_payload_offset - at));
+                    std::memcpy(b + done, w.encoded.data() + at, n);
                 } else {
-                    if (!cb(at - m.stream_payload_offset, b + done, n)) return Attempt::Error;
+                    if (!cb(at - w.m.stream_payload_offset, b + done, n)) return Attempt::Error;
                 }
                 done += n;
             }
-            crc.update(b, valid);
-            if (!write_exact(tmp.fd.fd, b, io, HEADER_BYTES + pos)) return io_error(direct);
-            pos += valid;
+            w.crc.update(b, valid);
+            if (!write_exact(w.tmp.fd.fd, b, io, HEADER_BYTES + w.pos)) return io_error(w.direct);
+            w.pos += valid;
         }
-        Header h = make_header(m);
-        h.payload_crc32 = crc.finish(); h.header_crc32 = compute_header_crc32(h);
-        if (ftruncate(tmp.fd.fd, static_cast<off_t>(m.payload_bytes + HEADER_BYTES)) != 0 ||
-            !write_exact(tmp.fd.fd, &h, sizeof(h), 0)) return io_error(direct);
-        if (fsync(tmp.fd.fd) != 0 || !tmp.fd.close()) return Attempt::Error;
-        if (rename(tmp.path.c_str(), final_path.c_str()) != 0) return Attempt::Error;
-        tmp.path.clear();
+        return Attempt::Ok;
+    }
+    Attempt publish_tmp(Writer& w) {
+        Header h = make_header(w.m);
+        h.payload_crc32 = w.crc.finish(); h.header_crc32 = compute_header_crc32(h);
+        if (ftruncate(w.tmp.fd.fd, static_cast<off_t>(w.m.payload_bytes + HEADER_BYTES)) != 0 ||
+            !write_exact(w.tmp.fd.fd, &h, sizeof(h), 0)) return io_error(w.direct);
+        if (fsync(w.tmp.fd.fd) != 0 || !w.tmp.fd.close()) return Attempt::Error;
+        if (rename(w.tmp.path.c_str(), w.final_path.c_str()) != 0) return Attempt::Error;
+        w.tmp.path.clear();
         return sync_directory(cfg.directory) ? Attempt::Ok : Attempt::Error;
     }
-    bool save(const Snapshot& s, const StreamWriteCallback& cb, LookupResult* saved) {
-        if (!cb || s.tokens.empty() || s.tokens.size() < cfg.min_tokens || !s.num_pages ||
-            s.image_spans.size() > UINT32_MAX || !valid_spans(s.image_spans, s.tokens.size())) return false;
+    std::unique_ptr<Writer> make_writer(const Metadata& m, const Snapshot& s, bool direct) {
+        auto w = std::make_unique<Writer>();
+        w->m = m; w->encoded = encode_metadata(m, s); w->final_path = path_for(cfg, m); w->direct = direct;
+        return w;
+    }
+    Metadata describe(const Snapshot& s) const {
         Metadata m{};
         m.model_config_hash = cfg.model_config_hash; m.numeric_mode_tag = cfg.numeric_mode_tag;
         m.rank = cfg.rank; m.world = cfg.world; m.num_layers = cfg.num_layers;
@@ -536,7 +585,13 @@ struct Cache::Impl {
         m.num_tokens = s.tokens.size(); m.num_pages = s.num_pages;
         m.token_seq_hash = hash_tokens(s.tokens); m.image_span_count = s.image_spans.size();
         m.image_span_hash = hash_image_spans(s.image_spans); m.mtp_valid = s.mtp_valid ? 1 : 0;
-        if (!derive(m) || !m.num_layers || !m.world || m.rank >= m.world ||
+        if (!derive(m)) m.payload_bytes = 0;
+        return m;
+    }
+    bool can_take(const Snapshot& s, const Metadata& m) {
+        if (s.tokens.empty() || s.tokens.size() < cfg.min_tokens || !s.num_pages ||
+            s.image_spans.size() > UINT32_MAX || !valid_spans(s.image_spans, s.tokens.size())) return false;
+        if (!m.payload_bytes || !m.num_layers || !m.world || m.rank >= m.world ||
             m.payload_bytes + HEADER_BYTES > cfg.max_bytes) return false;
         struct statvfs sv{};
         if (statvfs(cfg.directory.c_str(), &sv) != 0) return false;
@@ -545,32 +600,90 @@ struct Cache::Impl {
         u64 avail = sv.f_bavail > UINT64_MAX / unit ? UINT64_MAX : sv.f_bavail * unit;
         u64 file_bytes = m.payload_bytes + HEADER_BYTES;
         if (avail < cfg.min_free_bytes || file_bytes > avail - cfg.min_free_bytes) return false;
-        if (!ensure_bounce()) return false;
-        std::vector<uint8_t> encoded = encode_metadata(m, s);
-        std::string key = filename_for(m), final_path = path_for(cfg, m);
+        return ensure_bounce();
+    }
+    void add_entry(const Metadata& m, const std::string& path, const Snapshot& s) {
+        const std::string key = filename_for(m);
+        auto old = entries.find(key);
+        if (old != entries.end()) total_bytes -= old->second.bytes;
+        Entry e;
+        e.meta = m; e.path = path; e.tokens = s.tokens; e.spans = s.image_spans;
+        e.bytes = m.payload_bytes + HEADER_BYTES; e.lru = ++next_lru;
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0)
+            e.mtime = static_cast<u64>(st.st_mtim.tv_sec) * 1000000000ULL + st.st_mtim.tv_nsec;
+        total_bytes += e.bytes;
+        entries[key] = std::move(e);
+    }
+    bool save(const Snapshot& s, const StreamWriteCallback& cb, LookupResult* saved) {
+        const Metadata m = describe(s);
+        if (!cb || !can_take(s, m)) return false;
+        u64 file_bytes = m.payload_bytes + HEADER_BYTES;
+        std::string key = filename_for(m);
         u64 old_bytes = entries.count(key) ? entries[key].bytes : 0;
         while (total_bytes - old_bytes > cfg.max_bytes - file_bytes) {
             if (!evict_one(key)) return false;
         }
         Attempt result = Attempt::Error;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            bool direct = attempt == 0;
-            result = save_attempt(m, encoded, cb, final_path, direct);
+        for (bool direct : {true, false}) {
+            auto w = make_writer(m, s, direct);
+            result = open_tmp(*w);
+            if (result == Attempt::Ok) result = write_payload(*w, m.payload_bytes, cb);
+            if (result == Attempt::Ok) result = publish_tmp(*w);
             if (result == Attempt::DirectEinval && direct) { ++fallbacks; continue; }
             last_direct = result == Attempt::Ok && direct;
             break;
         }
         if (result != Attempt::Ok) return false;
-        Entry e;
-        e.meta = m; e.path = final_path; e.tokens = s.tokens; e.spans = s.image_spans;
-        e.bytes = file_bytes; e.lru = ++next_lru;
-        struct stat st{};
-        if (stat(final_path.c_str(), &st) == 0)
-            e.mtime = static_cast<u64>(st.st_mtim.tv_sec) * 1000000000ULL + st.st_mtim.tv_nsec;
-        total_bytes = total_bytes - old_bytes + file_bytes;
-        entries[key] = std::move(e);
-        if (saved) *saved = LookupResult{true, final_path, m};
+        add_entry(m, path_for(cfg, m), s);
+        if (saved) *saved = LookupResult{true, path_for(cfg, m), m};
         return true;
+    }
+    bool write_save(u64 upto, const StreamWriteCallback& cb) {
+        if (!saving || !cb) return false;
+        upto = upto >= saving->m.payload_bytes ? saving->m.payload_bytes : upto & ~static_cast<u64>(HEADER_BYTES - 1);
+        Attempt result = saving->tmp.fd.fd < 0 ? open_tmp(*saving) : Attempt::Ok;
+        if (result == Attempt::Ok) result = write_payload(*saving, upto, cb);
+        if (result == Attempt::DirectEinval) { // Once more from the start, without O_DIRECT.
+            ++fallbacks;
+            saving = make_writer(saving->m, saving_text, false);
+            result = open_tmp(*saving);
+            if (result == Attempt::Ok) result = write_payload(*saving, upto, cb);
+        }
+        return result == Attempt::Ok;
+    }
+    bool end_save(bool keep) {
+        const auto w = std::move(saving); // Its end deletes a file that is not published below.
+        const Snapshot text = std::move(saving_text);
+        saving_text = {};
+        if (!keep) return true;
+        if (!w || w->tmp.fd.fd < 0 || w->pos != w->m.payload_bytes) return false;
+        if (publish_tmp(*w) != Attempt::Ok) {
+            if (w->tmp.path.empty()) unlink(w->final_path.c_str()); // It already had its final name.
+            return false;
+        }
+        last_direct = w->direct;
+        add_entry(w->m, w->final_path, text);
+        return true;
+    }
+    std::map<std::string, Entry>::iterator find(const Metadata& key) {
+        auto best = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            const Metadata& m = it->second.meta;
+            if (!identity_matches(m, cfg) ||
+                std::tie(m.model_config_hash, m.numeric_mode_tag, m.world, m.num_layers,
+                    m.kv_page_bytes, m.idx_page_bytes, m.num_tokens, m.num_pages,
+                    m.token_seq_hash, m.image_span_count, m.image_span_hash, m.mtp_valid) !=
+                std::tie(key.model_config_hash, key.numeric_mode_tag, key.world, key.num_layers,
+                    key.kv_page_bytes, key.idx_page_bytes, key.num_tokens, key.num_pages,
+                    key.token_seq_hash, key.image_span_count, key.image_span_hash, key.mtp_valid)) continue;
+            if (best == entries.end() || it->second.lru > best->second.lru) best = it;
+        }
+        return best;
+    }
+    bool drop(const Metadata& key) {
+        auto it = find(key);
+        return it == entries.end() || erase_key(it->first);
     }
     Attempt load_attempt(const Entry& e, const std::vector<uint8_t>& encoded,
                          const StreamReadCallback& cb, bool direct) {
@@ -694,18 +807,7 @@ LookupResult Cache::exact(const Metadata& key) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     try {
         if (!enabled() || (!impl_->initialized && !impl_->rescan())) return {};
-        auto best = impl_->entries.end();
-        for (auto it = impl_->entries.begin(); it != impl_->entries.end(); ++it) {
-            const Metadata& m = it->second.meta;
-            if (!identity_matches(m, impl_->cfg) ||
-                std::tie(m.model_config_hash, m.numeric_mode_tag, m.world, m.num_layers,
-                    m.kv_page_bytes, m.idx_page_bytes, m.num_tokens, m.num_pages,
-                    m.token_seq_hash, m.image_span_count, m.image_span_hash, m.mtp_valid) !=
-                std::tie(key.model_config_hash, key.numeric_mode_tag, key.world, key.num_layers,
-                    key.kv_page_bytes, key.idx_page_bytes, key.num_tokens, key.num_pages,
-                    key.token_seq_hash, key.image_span_count, key.image_span_hash, key.mtp_valid)) continue;
-            if (best == impl_->entries.end() || it->second.lru > best->second.lru) best = it;
-        }
+        auto best = impl_->find(key);
         if (best == impl_->entries.end()) return {};
         best->second.lru = ++impl_->next_lru;
         utimensat(AT_FDCWD, best->second.path.c_str(), nullptr, 0);
@@ -733,6 +835,100 @@ bool Cache::invalidate(const LookupResult& hit) {
         auto it = impl_->entries.find(filename_for(hit.metadata));
         return it != impl_->entries.end() && hit.path == it->second.path && impl_->erase_key(it->first);
     } catch (...) { return false; }
+}
+Metadata Cache::describe(const Snapshot& s) const { return impl_->describe(s); }
+bool Cache::begin_save(const Snapshot& s) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    try {
+        if (!enabled() || (!impl_->initialized && !impl_->rescan()) || impl_->saving) return false;
+        const Metadata m = impl_->describe(s);
+        if (!impl_->can_take(s, m)) return false;
+        impl_->saving_text = s;
+        impl_->saving = impl_->make_writer(m, s, true);
+        return true;
+    } catch (...) { return false; }
+}
+bool Cache::write_save(u64 upto, const StreamWriteCallback& cb) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    try { return impl_->write_save(upto, cb); } catch (...) { return false; }
+}
+bool Cache::end_save(bool keep) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    try { return impl_->end_save(keep); } catch (...) { return false; }
+}
+LookupResult Cache::stored_in(const std::vector<int32_t>& tokens, const std::vector<ImageSpan>& spans,
+                              bool mtp_valid, bool or_longer) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    LookupResult best{};
+    std::vector<ImageSpan> of_file, of_tokens;
+    for (const auto& kv : impl_->entries) {
+        const Entry& e = kv.second;
+        const u64 n = e.meta.num_tokens, len = tokens.size(), common = std::min(n, len);
+        if ((n > len && !or_longer) || (n != len && !should_skip_save(common, std::max(n, len), impl_->cfg.min_delta)) ||
+            (best.found && n <= best.metadata.num_tokens) || (e.meta.mtp_valid != 0) != mtp_valid ||
+            !std::equal(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(common), e.tokens.begin()) ||
+            !spans_before(e.spans, common, of_file) || !spans_before(spans, common, of_tokens) ||
+            of_file != of_tokens) continue;
+        best = LookupResult{true, e.path, e.meta};
+    }
+    return best;
+}
+void Cache::rely_on(const LookupResult& hit, const Snapshot& s) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = hit.found ? impl_->find(hit.metadata) : impl_->entries.end();
+    if (it == impl_->entries.end()) return;
+    auto& all = it->second.reliances;
+    if (all.size() >= MAX_RELIANCES) return;
+    // An earlier state of the same conversation is replaced.
+    all.erase(std::remove_if(all.begin(), all.end(), [&](const Reliance& r) { return contains(s, r); }), all.end());
+    all.push_back(reliance_of(s.tokens, s.image_spans));
+    // On a file system without attributes it is known until the next start only.
+    (void)setxattr(it->second.path.c_str(), RELIANCE_ATTR, all.data(), all.size() * sizeof(Reliance), 0);
+}
+bool Cache::others_rely_on(const LookupResult& hit, const Snapshot& s) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = hit.found ? impl_->find(hit.metadata) : impl_->entries.end();
+    if (it == impl_->entries.end()) return false;
+    const auto& all = it->second.reliances;
+    return all.size() >= MAX_RELIANCES ||
+        !std::all_of(all.begin(), all.end(), [&](const Reliance& r) { return contains(s, r); });
+}
+LookupResult Cache::over_limit(const Metadata& keep) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->total_bytes <= impl_->cfg.max_bytes) return {};
+    const auto kept = impl_->find(keep);
+    const Entry* oldest = nullptr;
+    for (auto it = impl_->entries.begin(); it != impl_->entries.end(); ++it)
+        if (it != kept && (!oldest || it->second.lru < oldest->lru)) oldest = &it->second;
+    return oldest ? LookupResult{true, oldest->path, oldest->meta} : LookupResult{};
+}
+std::vector<Metadata> Cache::keys() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::vector<Metadata> out;
+    for (const auto& kv : impl_->entries) out.push_back(kv.second.meta);
+    return out;
+}
+bool Cache::has(const Metadata& key) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->find(key) != impl_->entries.end();
+}
+bool Cache::drop(const Metadata& key) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->drop(key);
+}
+bool Cache::keep_only(const std::vector<Metadata>& keys) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::vector<std::string> kept;
+    for (const Metadata& key : keys) {
+        auto it = impl_->find(key);
+        if (it != impl_->entries.end()) kept.push_back(it->first);
+    }
+    bool ok = true;
+    for (auto it = impl_->entries.begin(); it != impl_->entries.end();) {
+        const std::string name = (it++)->first;
+        if (std::find(kept.begin(), kept.end(), name) == kept.end()) ok = impl_->erase_key(name) && ok;
+    }
+    return ok;
 }
 u64 Cache::direct_io_fallbacks() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
