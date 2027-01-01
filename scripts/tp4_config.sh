@@ -85,27 +85,36 @@ NC_TAG="${NC_TAG:-flash-tp4}"
 HTTP_UNIT_NAME="${HTTP_UNIT_NAME:-nemochonk-flash-tp4-http}"
 
 # 3. Model defaults
-#    QUANT=lossless|fitq|derisked (convenience alias for FITQ / DERISKED)
+#    QUANT=lossless|fitq|derisked|derisked-fitq (convenience alias for FITQ / DERISKED)
 #      - lossless (default): mistralai/NemoChonk-Flash-422B-A24B-Preview (TP=4)
 #      - fitq / fitq2 / 3.5bpw: Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw
 #      - derisked: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked
+#      - derisked-fitq: Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw (TP=2)
 if [[ "${NANO_TP2:-0}" != "1" ]]; then
 if [[ -n "${QUANT:-}" ]]; then
   case "${QUANT,,}" in
     lossless|mxfp4|fp4|default)
       FITQ=0
       DERISKED=0
+      NC_DERISKED_FITQ=0
       ;;
     fitq|fitq2|3.5bpw|fitq2-3.5bpw)
       FITQ=1
       DERISKED=0
+      NC_DERISKED_FITQ=0
       ;;
     derisked)
       FITQ=0
       DERISKED=1
+      NC_DERISKED_FITQ=0
+      ;;
+    derisked-fitq|derisked-fitq2)
+      FITQ=1
+      DERISKED=1
+      NC_DERISKED_FITQ=1
       ;;
     *)
-      printf '[flash-tp4] ERROR: Invalid QUANT=%q (expected lossless, fitq, or derisked)\n' "${QUANT}" >&2
+      printf '[flash-tp4] ERROR: Invalid QUANT=%q (expected lossless, fitq, derisked, or derisked-fitq)\n' "${QUANT}" >&2
       exit 1
       ;;
   esac
@@ -113,9 +122,15 @@ fi
 FITQ="${FITQ:-0}"
 DERISKED="${DERISKED:-0}"
 if [[ "${FITQ}" == "1" ]]; then
-  _nc_default_repo="Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
-  _nc_default_dir="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
-  _nc_default_name="NemoChonk-Flash-422B-FITQ2-3.5bpw"
+  if [[ "${NC_DERISKED_FITQ:-0}" == "1" ]]; then
+    _nc_default_repo="Mia-AiLab/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw"
+    _nc_default_dir="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw"
+    _nc_default_name="NemoChonk-Flash-422B-Derisked-FITQ2-3.5bpw"
+  else
+    _nc_default_repo="Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
+    _nc_default_dir="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
+    _nc_default_name="NemoChonk-Flash-422B-FITQ2-3.5bpw"
+  fi
   TP="${TP:-2}"
   NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-nemochonk-flash-fitq-nfs}"
   NFS_PORT="${NFS_PORT:-2053}"

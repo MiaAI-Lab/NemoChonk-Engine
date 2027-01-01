@@ -23,8 +23,15 @@ if [[ -z "${NC_DENSE_PREFILL_MX8+x}" && -z "${NC_MOE_PREFILL_QMMA+x}" ]] && comm
   fi
 fi
 
+if [[ "${NC_VARIANT_LOCAL_P2P:-0}" == "1" && -z "${NC_KV_POOL_PAGES:-}" && -n "${NC_PRESET_KV_POOL_PAGES:-}" ]]; then
+  export NC_KV_POOL_PAGES="${NC_PRESET_KV_POOL_PAGES}"
+fi
+if [[ "${NC_VARIANT_LOCAL_P2P:-0}" == "1" && -z "${NC_FITQ2_TP2_VISION_RANK1:-}" ]]; then
+  export NC_FITQ2_TP2_VISION_RANK1=0
+fi
+
 USE_SYSTEMD=0
-if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+if [[ "${NC_VARIANT_LOCAL_P2P:-0}" != "1" && "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
   USE_SYSTEMD=1
 fi
 
@@ -47,6 +54,40 @@ fi
 if [[ -n "${WEIGHT_OVERLAY:-}" ]]; then
   ENGINE_ARGS+=(--weight-overlay "${WEIGHT_OVERLAY}")
 fi
+if [[ "${NC_VARIANT_LOCAL_P2P:-0}" == "1" ]]; then
+  ENGINE_ARGS+=(
+    --tp "${TP}"
+    --rank 0
+    --master "${TP_MASTER:-127.0.0.1}"
+    --master-port "${MASTER_PORT:-29591}"
+    --device "${NC_CUDA_DEVICE:-0}"
+  )
+fi
+
+build_local_worker_args() {
+  local rank="$1"
+  local i=0
+  WORKER_ARGS=()
+  while (( i < ${#ENGINE_ARGS[@]} )); do
+    case "${ENGINE_ARGS[$i]}" in
+      --serve-socket)
+        i=$((i + 2))
+        ;;
+      --rank)
+        WORKER_ARGS+=(--rank "${rank}")
+        i=$((i + 2))
+        ;;
+      --device)
+        WORKER_ARGS+=(--device "${rank}")
+        i=$((i + 2))
+        ;;
+      *)
+        WORKER_ARGS+=("${ENGINE_ARGS[$i]}")
+        i=$((i + 1))
+        ;;
+    esac
+  done
+}
 
 HTTP_ARGS=(
   --socket "${SOCK_PATH}"
@@ -81,6 +122,7 @@ ENV_VARS=(
   NC_GDP_WY_PREP_V2 NC_GDP_PREP_V2_OPT NC_STOCH_COPY_MIN_LEN NC_TUNE_FILE
   NC_SMQA_H16_V2 NC_W2_SX NC_BF16_P12 NC_WIDE_DEFER NC_PV_TELEMETRY NC_TRUNK_GRAPH NC_MTP_GRAPH NC_ALLOC_R_BASE NC_ALLOC_R_EXTRA
   NC_MX8_SB_LN NC_MX8_SB_254 NC_MX8_SB_SC4 NC_PREFILL_PROFILE NC_MOE_W2_QMMA_BN NC_MOE_W1_2X4 NC_DSA_DENSE_FAST
+  NC_LOCAL_P2P NC_FITQ2_TP2_VISION_RANK1 NC_FITQ2_RAGGED_M128
 )
 
 HTTP_ENV_VARS=(
@@ -163,6 +205,12 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   echo "  LOCK_FILE       = ${LOCK_FILE}"
   echo "  LOGS            = ${RUN_DIR}/{engine,http}.log (archive -> ${LOG_ARCHIVE_DIR}/run-*)"
   echo "  ENGINE_CMD      = ${ROOT}/build/nemochonk_engine ${ENGINE_ARGS[*]}"
+  if [[ "${NC_VARIANT_LOCAL_P2P:-0}" == "1" ]]; then
+    for _rank in $(seq 1 $((TP - 1))); do
+      build_local_worker_args "${_rank}"
+      echo "  WORKER_CMD      = ${ROOT}/build/nemochonk_engine ${WORKER_ARGS[*]}"
+    done
+  fi
   echo "  HTTP_CMD        = ${PY_BIN} ${ROOT}/server/http_server.py ${HTTP_ARGS[*]}"
   for var in "${ENV_VARS[@]}"; do
     if [[ -n "${!var:-}" ]]; then
@@ -233,6 +281,17 @@ else
     "${ENGINE_ARGS[@]}" \
     >"${RUN_DIR}/engine.log" 2>&1 </dev/null 9>&- &
   echo $! > "${RUN_DIR}/engine.pid"
+fi
+
+if [[ "${NC_VARIANT_LOCAL_P2P:-0}" == "1" ]]; then
+  for _rank in $(seq 1 $((TP - 1))); do
+    build_local_worker_args "${_rank}"
+    echo "[start] Launching TP rank ${_rank} on device ${_rank}..."
+    setsid "${ROOT}/build/nemochonk_engine" \
+      "${WORKER_ARGS[@]}" \
+      >"${RUN_DIR}/engine-rank${_rank}.log" 2>&1 </dev/null 9>&- &
+    echo $! > "${RUN_DIR}/engine-rank${_rank}.pid"
+  done
 fi
 
 echo "[start] Waiting for engine socket ${SOCK_PATH} (timeout ${ENGINE_TIMEOUT}s)..."
