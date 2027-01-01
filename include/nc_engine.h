@@ -528,6 +528,7 @@ private:
 
     // Optional rank-local NVMe prefix cache. All hooks are inert when nvme_cache_ is null.
     void init_nvme_prefix_cache();
+    void nvme_prepare_buffers();
     bool nvme_check_prefix(const std::vector<int>& toks,
                            const std::vector<ImageSpanKey>& img_spans,
                            nvme_prefix::LookupResult& hit,
@@ -563,6 +564,7 @@ private:
     void nvme_worker_check(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_worker_load(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_worker_save(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    bool nvme_load_file(int slot_idx, int target_idx, const nvme_prefix::LookupResult& hit);
 
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 

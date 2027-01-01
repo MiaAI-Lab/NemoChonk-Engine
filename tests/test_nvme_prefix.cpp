@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "nc_nvme_prefix.h"
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -344,8 +346,76 @@ static void test_partial_ram_hit_upgrade_policy() {
     CHECK(should_use_nvme_hit(1, 1000, 3048, 2048));
 }
 
+void test_buffers() {
+    for (int refused : {-1, 0, 1, 2}) { // Which buffer can not be pinned; 2: none can.
+        for (bool direct : {true, false}) {
+            TempDir d; Config c = config(d.path);
+            c.kv_page_bytes = 3ULL << 20; c.max_bytes = 128ULL << 20;
+            c.test_inject_direct_einval = !direct;
+            std::vector<uint8_t*> got, pinned, unpinned;
+            {
+                Cache cache(c);
+                CHECK(cache.startup());
+                const auto pin = [&](void* p, size_t bytes) {
+                    auto* b = static_cast<uint8_t*>(p);
+                    CHECK(bytes == BOUNCE_BYTES && reinterpret_cast<uintptr_t>(p) % 65536 == 0);
+                    CHECK(std::all_of(b, b + bytes, [](uint8_t v) { return v == 0; }));
+                    got.push_back(b);
+                    if (refused == 2 || refused == static_cast<int>(got.size()) - 1) return false;
+                    pinned.push_back(b);
+                    return true;
+                };
+                CHECK(cache.prepare_buffers(pin, [&](void* p) { unpinned.push_back(static_cast<uint8_t*>(p)); }));
+                CHECK(got.size() == 2 && got[0] != got[1]);
+                std::set<int> used;
+                const auto in_buffer = [&](const void* at, size_t n) {
+                    const auto* p = static_cast<const uint8_t*>(at);
+                    for (int i = 0; i < 2; ++i)
+                        if (p >= got[i] && p + n <= got[i] + BOUNCE_BYTES) { used.insert(i); return true; }
+                    return false;
+                };
+                Snapshot s = snapshot({5, 6, 7, 8});
+                s.num_pages = 12; // 36 MiB, more than both buffers.
+                LookupResult hit;
+                const auto write = [&](uint64_t, void* dst, size_t n) { std::memset(dst, 7, n); return in_buffer(dst, n); };
+                const auto read = [&](uint64_t, const void* src, size_t n) { return in_buffer(src, n); };
+                CHECK(cache.save(s, write, &hit));
+                CHECK(used.size() == 2);
+                used.clear();
+                CHECK(cache.load(hit, read) && used.size() == 2);
+                CHECK(got.size() == 2 && unpinned.empty());
+            }
+            std::sort(pinned.begin(), pinned.end()); std::sort(unpinned.begin(), unpinned.end());
+            CHECK(unpinned == pinned && pinned.size() == (refused < 0 ? 2U : refused == 2 ? 0U : 1U));
+        }
+    }
+}
+
+void test_crc32() {
+    std::vector<uint8_t> data(70000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i + (i >> 7));
+    const char* digits = "123456789";
+    for (bool instruction : {false, true}) {
+        if (instruction && !has_crc32_instruction()) { std::puts("SKIP: no CRC32 instruction, only the table was checked"); break; }
+        CHECK(~crc32_update(~0U, digits, 9, instruction) == 0xCBF43926U);
+        for (size_t at = 0; at < 17; ++at)
+            for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{4096}, size_t{65537}}) {
+                uint32_t bitwise = ~0U;
+                for (size_t i = 0; i < n; ++i) {
+                    bitwise ^= data[at + i];
+                    for (int b = 0; b < 8; ++b) bitwise = (bitwise >> 1) ^ (0xEDB88320U & (0U - (bitwise & 1U)));
+                }
+                CHECK(crc32_update(~0U, data.data() + at, n, instruction) == bitwise);
+                const size_t half = n / 3; // In two parts, as a file is written in pieces.
+                CHECK(crc32_update(crc32_update(~0U, data.data() + at, half, instruction),
+                                   data.data() + at + half, n - half, instruction) == bitwise);
+            }
+    }
+}
+
 int main() {
     test_env_and_disabled();
+    test_crc32();
     test_roundtrip_and_longest_prefix();
     test_should_skip_save();
     test_forced_direct_fallback();
@@ -355,5 +425,6 @@ int main() {
     test_lru_and_free_floor();
     test_multi_evict_and_large_multichunk();
     test_partial_ram_hit_upgrade_policy();
+    test_buffers();
     std::puts("nvme_prefix: all tests passed");
 }

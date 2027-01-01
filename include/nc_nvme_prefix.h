@@ -87,6 +87,9 @@ struct alignas(HEADER_BYTES) Header {
 };
 static_assert(sizeof(Header) == HEADER_BYTES && alignof(Header) == HEADER_BYTES);
 uint32_t compute_header_crc32(const Header& header);
+// One step of the CRC32 of the files (start with ~0, invert at the end), with the processor's instruction or a table.
+bool has_crc32_instruction();
+uint32_t crc32_update(uint32_t crc, const void* data, size_t bytes, bool use_instruction);
 uint64_t hash_tokens(const std::vector<int32_t>& tokens);
 uint64_t hash_image_spans(const std::vector<ImageSpan>& spans);
 
@@ -121,6 +124,9 @@ public:
     Cache(const Cache&) = delete;
     Cache& operator=(const Cache&) = delete;
     bool enabled() const;
+    // Allocates the buffers that files are written and read through, which the first save or load does otherwise.
+    // `pin` gets each of them, touched, and says whether `unpin` is to be called before it is freed.
+    bool prepare_buffers(const std::function<bool(void* buffer, size_t bytes)>& pin, std::function<void(void*)> unpin);
     bool startup(); // Create directory, remove orphan .tmp files, scan and enforce cap.
     bool scan();    // Rescan; valid other-rank/identity files are left untouched.
     LookupResult longest_prefix(const Snapshot& request);

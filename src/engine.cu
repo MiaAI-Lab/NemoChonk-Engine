@@ -1646,12 +1646,44 @@ void NemoChonkEngine::init_nvme_prefix_cache() {
                     static_cast<unsigned long long>(nvme_config_.min_delta),
                     nvme_config_.allow_milestones ? 1 : 0);
         std::fflush(stdout);
+        nvme_prepare_buffers();
     } catch (...) {
         nvme_cache_.reset();
         nvme_config_ = {};
         std::fprintf(stderr, "[nvme-prefix] Rank %d initialization failed; local cache disabled.\n",
                      tp_.rank());
     }
+}
+
+// Pins the buffers of the store and copies once each way with the sizes that storing and loading use. Measured on
+// four GB10: the first such copy of a process, made while a prompt was being read, blocked every rank for 21 s.
+void NemoChonkEngine::nvme_prepare_buffers() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t pool_bytes = static_cast<size_t>(kv_pool_.num_layers) * kv_pool_.page_capacity * KV_PAGE_BYTES;
+    int plain = 0;
+    bool copied = true;
+    auto copy = [&](void* dst, const void* src, size_t n, cudaMemcpyKind kind) {
+        copied = cudaMemcpyAsync(dst, src, n, kind, main_stream_) == cudaSuccess && copied;
+        copied = cudaStreamSynchronize(main_stream_) == cudaSuccess && copied;
+    };
+    const bool ready = nvme_cache_->prepare_buffers([&](void* buffer, size_t bytes) {
+        const bool pinned = cudaHostRegister(buffer, bytes, cudaHostRegisterDefault) == cudaSuccess;
+        if (!pinned) ++plain;
+        for (size_t n : {bytes, static_cast<size_t>(KV_PAGE_BYTES), static_cast<size_t>(INDEXER_PAGE_BYTES),
+                         static_cast<size_t>(nvme_config_.hidden_bytes)}) {
+            n = std::min({n, bytes, pool_bytes});
+            copy(buffer, kv_pool_.kv_base, n, cudaMemcpyDeviceToHost);
+            copy(kv_pool_.kv_base, buffer, n, cudaMemcpyHostToDevice); // The same bytes: the pool does not change.
+        }
+        return pinned;
+    }, [](void* buffer) { cudaHostUnregister(buffer); });
+    std::vector<uint8_t> hidden(std::min<size_t>(nvme_config_.hidden_bytes, pool_bytes)); // As canonical_hidden.
+    copy(hidden.data(), kv_pool_.kv_base, hidden.size(), cudaMemcpyDeviceToHost);
+    cudaGetLastError(); // Storing and loading check their own copies.
+    std::printf("[nvme-prefix] Rank %d: buffers %s after %.2f s%s%s\n", tp_.rank(), ready ? "ready" : "missing",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                plain ? ", not pinned" : "", copied ? "" : ", a copy failed");
+    std::fflush(stdout);
 }
 
 void NemoChonkEngine::prepare_prefill_dense_weights() {
@@ -13509,16 +13541,6 @@ bool NemoChonkEngine::nvme_load_prefix(
     }
     tp_sync_slot_table(slot_idx, 0, main_stream_);
 
-    const bool local_ok = nvme_cache_->load(hit,
-        [&](uint64_t offset, const void* host_src, size_t bytes) {
-            return nvme_load_stream_chunk(slot_idx, target, m, offset, host_src, bytes);
-        });
-    if (!local_ok) {
-        nvme_rollback_load(slot_idx, target);
-        target_idx = -1;
-        return false;
-    }
-
     NvmeWireWriter writer;
     const NvmeMetadataWire wire = nvme_metadata_to_wire(m);
     bool serialized = writer.put(wire);
@@ -13527,7 +13549,12 @@ bool NemoChonkEngine::nvme_load_prefix(
     hdr.op = static_cast<uint32_t>(TpOp::NVME_PREFIX_LOAD);
     hdr.a = slot_idx;
     hdr.b = target;
-    if (!serialized || !nvme_broadcast_and_collect(hdr, writer.data(), m)) {
+    // All ranks read at the same time. The others are waited for also when this rank fails.
+    std::vector<int> sent;
+    const bool all_sent = serialized && nvme_broadcast_send(hdr, writer.data(), sent);
+    const bool local_ok = all_sent && nvme_load_file(slot_idx, target, hit);
+    const bool acks_ok = nvme_collect_acks(hdr, m, sent);
+    if (!all_sent || !local_ok || !acks_ok) {
         nvme_rollback_load(slot_idx, target);
         target_idx = -1;
         return false;
@@ -13545,6 +13572,22 @@ bool NemoChonkEngine::nvme_load_prefix(
     for (uint32_t phys : dst.pages) kv_pool_.inc_ref(phys);
     dst.export_pin = 0;
     return true;
+}
+
+bool NemoChonkEngine::nvme_load_file(int slot_idx, int target_idx, const nvme_prefix::LookupResult& hit) {
+    std::printf("[nvme-prefix] Rank %d load begin: %llu tokens, %llu MB\n", tp_.rank(),
+                static_cast<unsigned long long>(hit.metadata.num_tokens),
+                static_cast<unsigned long long>(hit.metadata.payload_bytes / 1000000));
+    std::fflush(stdout);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = nvme_cache_->load(hit,
+        [&](uint64_t offset, const void* host_src, size_t bytes) {
+            return nvme_load_stream_chunk(slot_idx, target_idx, hit.metadata, offset, host_src, bytes);
+        });
+    std::printf("[nvme-prefix] Rank %d load end: %s after %.2f s\n", tp_.rank(), ok ? "ok" : "failed",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::fflush(stdout);
+    return ok;
 }
 
 void NemoChonkEngine::nvme_save_global_prefix(
@@ -13716,11 +13759,7 @@ void NemoChonkEngine::nvme_worker_load(
         auto& gp = global_prefixes_[target];
         clear_global_prefix_entry(gp);
         gp.export_pin = 1; // Remains unpublished/pinned until RESTORE_PREFIX or rollback.
-        ok = nvme_cache_->load(hit,
-            [&](uint64_t offset, const void* host_src, size_t bytes) {
-                return nvme_load_stream_chunk(slot, target, hit.metadata,
-                                              offset, host_src, bytes);
-            });
+        ok = nvme_load_file(slot, target, hit);
     }
     nvme_send_ack(hdr, ok, ack_meta);
 }

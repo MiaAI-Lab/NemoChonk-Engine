@@ -15,10 +15,17 @@
 #include <tuple>
 #include <unistd.h>
 #include <utility>
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_acle.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 namespace nc::nvme_prefix {
 namespace {
 using u64 = uint64_t;
 constexpr size_t CHUNK = BOUNCE_BYTES;
+constexpr size_t BOUNCE_ALIGN = 64 * 1024; // The largest page of the systems used: a pinned buffer shares none.
+static_assert(BOUNCE_ALIGN % HEADER_BYTES == 0);
 bool add_overflow(u64 a, u64 b, u64& out) {
     if (a > UINT64_MAX - b) return true;
     out = a + b;
@@ -72,10 +79,9 @@ struct Crc {
         }
         return t;
     }
-    void update(const void* data, size_t n) {
+    static uint32_t by_table(uint32_t v, const void* data, size_t n) {
         const auto& t = tables();
         const auto* p = static_cast<const uint8_t*>(data);
-        uint32_t v = c;
         while (n >= 8) {
             uint32_t w0 = get32(p);
             uint32_t w1 = get32(p + 4);
@@ -94,8 +100,29 @@ struct Crc {
         while (n--) {
             v = (v >> 8) ^ t[0][(v ^ *p++) & 0xffU];
         }
-        c = v;
+        return v;
     }
+#if defined(__aarch64__) && defined(__linux__)
+    // The attribute allows the instruction in this function only, so the build needs no flag for it.
+#if defined(__clang__)
+    __attribute__((target("crc")))
+#else
+    __attribute__((target("+crc")))
+#endif
+    static uint32_t by_instruction(uint32_t v, const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (; n >= 8; p += 8, n -= 8) {
+            uint64_t w;
+            std::memcpy(&w, p, sizeof(w));
+            v = __crc32d(v, w);
+        }
+        while (n--) v = __crc32b(v, *p++);
+        return v;
+    }
+#else
+    static uint32_t by_instruction(uint32_t v, const void* data, size_t n) { return by_table(v, data, n); }
+#endif
+    void update(const void* data, size_t n) { c = crc32_update(c, data, n, has_crc32_instruction()); }
     uint32_t finish() const { return c ^ 0xffffffffU; }
 };
 bool derive(Metadata& m) {
@@ -289,6 +316,17 @@ struct Entry {
     u64 bytes = 0, mtime = 0, lru = 0;
 };
 } // namespace
+bool has_crc32_instruction() {
+#if defined(__aarch64__) && defined(__linux__)
+    static const bool has = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+    return has;
+#else
+    return false;
+#endif
+}
+uint32_t crc32_update(uint32_t crc, const void* data, size_t bytes, bool use_instruction) {
+    return use_instruction ? Crc::by_instruction(crc, data, bytes) : Crc::by_table(crc, data, bytes);
+}
 uint32_t compute_header_crc32(const Header& h) {
     const auto* p = reinterpret_cast<const uint8_t*>(&h);
     constexpr size_t at = offsetof(Header, header_crc32);
@@ -366,14 +404,21 @@ struct Cache::Impl {
     mutable std::mutex mu;
     std::map<std::string, Entry> entries;
     std::array<void*, 2> bounce{};
+    std::array<bool, 2> pinned{};
+    std::function<void(void*)> unpin;
     u64 total_bytes = 0, next_lru = 0, fallbacks = 0, tmp_seq = 0;
     bool initialized = false, last_direct = false;
     explicit Impl(Config c) : cfg(std::move(c)) {}
-    ~Impl() { for (void* p : bounce) free(p); }
+    ~Impl() {
+        for (size_t i = 0; i < bounce.size(); ++i) {
+            if (pinned[i]) unpin(bounce[i]);
+            free(bounce[i]);
+        }
+    }
     bool ensure_bounce() {
         if (bounce[0] && bounce[1]) return true;
         for (void*& p : bounce) {
-            if (!p && posix_memalign(&p, HEADER_BYTES, BOUNCE_BYTES) != 0) p = nullptr;
+            if (!p && posix_memalign(&p, BOUNCE_ALIGN, BOUNCE_BYTES) != 0) p = nullptr;
             if (!p) return false;
         }
         return true;
@@ -549,7 +594,6 @@ struct Cache::Impl {
             size_t valid = static_cast<size_t>(std::min<u64>(CHUNK, e.meta.payload_bytes - pos));
             size_t io = direct ? (valid + HEADER_BYTES - 1) & ~(HEADER_BYTES - 1) : valid;
             auto* b = static_cast<uint8_t*>(bounce[chunk++ & 1]);
-            std::memset(b, 0, io);
             if (direct) {
                 size_t got = 0;
                 while (got < valid) {
@@ -606,6 +650,17 @@ bool Cache::startup() {
     try { return impl_->rescan(); } catch (...) { return false; }
 }
 bool Cache::scan() { return startup(); }
+bool Cache::prepare_buffers(const std::function<bool(void*, size_t)>& pin, std::function<void(void*)> unpin) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (!impl_->ensure_bounce()) return false;
+    impl_->unpin = std::move(unpin);
+    for (size_t i = 0; i < impl_->bounce.size(); ++i) {
+        if (impl_->pinned[i]) continue;
+        std::memset(impl_->bounce[i], 0, BOUNCE_BYTES);
+        impl_->pinned[i] = pin(impl_->bounce[i], BOUNCE_BYTES);
+    }
+    return true;
+}
 LookupResult Cache::longest_prefix(const Snapshot& request) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     try {
