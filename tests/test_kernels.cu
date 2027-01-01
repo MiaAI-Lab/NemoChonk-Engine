@@ -14403,6 +14403,78 @@ static void test_fitq2_round29_kernels(cudaStream_t stream) {
     }
 }
 
+// Suite 73: KS GDP prefill (H=20) against the exact row-by-row recurrence, over two calls so the carried state counts too
+static void test_gdp_ks_h20(cudaStream_t stream) {
+    std::printf("\n--- Suite 73: KS GDP prefill, H=20 (solve in scan, keys stored once as BF16) ---\n");
+    constexpr int H = 20, CD = H * 704, ST = CD + H * 64, DB = H * 4, OD = H * 64, SE = H * 64 * 128, MT = 4096;
+    std::mt19937 rng(73);
+    auto up = [&](size_t n, float a) {
+        std::uniform_real_distribution<float> d(-a, a);
+        std::vector<__nv_bfloat16> h(n); for (auto& x : h) x = __float2bfloat16(d(rng));
+        __nv_bfloat16* p = nullptr; NC_CUDA_CHECK(cudaMalloc(&p, n * 2)); NC_CUDA_CHECK(cudaMemcpy(p, h.data(), n * 2, cudaMemcpyHostToDevice)); return p;
+    };
+    __nv_bfloat16 *q = up(static_cast<size_t>(MT) * ST, 2.0f), *w = up(static_cast<size_t>(CD) * 4, 0.5f), *db = up(static_cast<size_t>(MT) * DB, 2.0f);
+    __nv_bfloat16 *A = up(H, 0.4f), *dt = up(H, 0.4f), *cs0 = up(static_cast<size_t>(CD) * 3, 2.0f), *cs = up(static_cast<size_t>(CD) * 3, 0.0f);
+    __nv_bfloat16 *conv = up(static_cast<size_t>(8) * CD, 0.0f), *o = up(static_cast<size_t>(MT) * OD, 0.0f);
+    std::vector<float> h0(SE); { std::uniform_real_distribution<float> d(-0.25f, 0.25f); for (auto& x : h0) x = d(rng); }
+    float* ssm = nullptr; NC_CUDA_CHECK(cudaMalloc(&ssm, SE * 4));
+    struct R { std::vector<__nv_bfloat16> o, cs; std::vector<float> s; };
+    auto run = [&](int mode, int T1, int T, float dlb) { // mode -1: reference
+        NC_CUDA_CHECK(cudaMemcpy(cs, cs0, static_cast<size_t>(CD) * 6, cudaMemcpyDeviceToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(ssm, h0.data(), SE * 4, cudaMemcpyHostToDevice));
+        set_gdp_ks_override(mode);
+        for (int t = 0; t < T;) {
+            const int n = (mode < 0) ? std::min(8, T - t) : ((t == 0) ? T1 : T - T1);
+            const __nv_bfloat16 *qt = q + static_cast<size_t>(t) * ST, *dbt = db + static_cast<size_t>(t) * DB;
+            __nv_bfloat16* ot = o + static_cast<size_t>(t) * OD;
+            if (mode < 0) {
+                launch_gdp_causal_conv1d_silu(qt, ST, w, cs, nullptr, conv, n, CD, stream);
+                launch_gdp_householder3_recurrent(conv, dbt, A, dt, ssm, nullptr, ot, n, stream, H, dlb);
+            } else launch_gdp_fused_conv_wy(qt, ST, w, cs, dbt, A, dt, ssm, ot, n, stream, 0, 0, H, dlb, false);
+            t += n;
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        set_gdp_ks_override(-1);
+        R x; x.o.resize(static_cast<size_t>(T) * OD); x.cs.resize(static_cast<size_t>(CD) * 3); x.s.resize(SE);
+        NC_CUDA_CHECK(cudaMemcpy(x.o.data(), o, x.o.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(x.cs.data(), cs, x.cs.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(x.s.data(), ssm, SE * 4, cudaMemcpyDeviceToHost));
+        return x;
+    };
+    double eo = 0, es = 0, wo = 0, ws = 0; int64_t csd = 0;
+    const int cases[][2] = {{32, 64}, {33, 82}, {47, 96}, {129, 336}, {1000, 2048}};
+    for (const auto& c : cases) for (float dlb : {-10.0f, -1e9f}) {
+        const R ref = run(-1, 0, c[1], dlb), ks = run(1, c[0], c[1], dlb), wy = run(0, c[0], c[1], dlb);
+        auto rel = [&](const R& a, double& mo, double& ms) {
+            double d = 0, n = 0, d2 = 0, n2 = 0;
+            for (size_t i = 0; i < ref.o.size(); ++i) { double r = __bfloat162float(ref.o[i]), e = __bfloat162float(a.o[i]) - r; d += e * e; n += r * r; }
+            for (size_t i = 0; i < ref.s.size(); ++i) { double r = ref.s[i], e = a.s[i] - r; d2 += e * e; n2 += r * r; }
+            mo = std::max(mo, std::isfinite(d) ? std::sqrt(d / n) : 1e9); ms = std::max(ms, std::isfinite(d2) ? std::sqrt(d2 / n2) : 1e9);
+        };
+        rel(ks, eo, es); rel(wy, wo, ws);
+        csd += std::memcmp(ref.cs.data(), ks.cs.data(), ref.cs.size() * 2) != 0;
+    }
+    std::printf("  WY kernels vs recurrence: out %.3e, state %.3e\n", wo, ws);
+    check_pass("73A: KS GDP output vs exact recurrence (T=64..2048, two calls)", eo < 2e-3 && eo <= wo * 1.1, eo, "rel_l2");
+    check_pass("73B: KS GDP state vs exact recurrence, no worse than WY", es < 1e-3 && es <= ws * 1.1, es, "rel_l2");
+    check_pass("73C: KS GDP conv state bit-exact", csd == 0, static_cast<double>(csd), "cases");
+    uint8_t* fl = nullptr; NC_CUDA_CHECK(cudaMalloc(&fl, 48u << 20));
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    float ms[2] = {0, 0};
+    for (int it = 0; it < 26; ++it) {
+        set_gdp_ks_override(it & 1);
+        NC_CUDA_CHECK(cudaMemsetAsync(fl, it, 48u << 20, stream));
+        cudaEventRecord(e0, stream);
+        launch_gdp_fused_conv_wy(q, ST, w, cs, db, A, dt, ssm, o, MT, stream, 0, 0, H, -10.0f, false);
+        cudaEventRecord(e1, stream); NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float m = 0; cudaEventElapsedTime(&m, e0, e1); if (it > 1) ms[it & 1] += m / 12;
+    }
+    set_gdp_ks_override(-1);
+    std::printf("  [73 bench T=4096 H=20 cold-L2] WY=%.3f ms | KS=%.3f ms (%+.1f%%)\n", ms[0], ms[1], 100.0 * (ms[0] - ms[1]) / ms[0]);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (void* p : {(void*)q, (void*)w, (void*)db, (void*)A, (void*)dt, (void*)cs0, (void*)cs, (void*)conv, (void*)o, (void*)ssm, (void*)fl}) cudaFree(p);
+}
+
 static void test_fitq2_round30_gdp_wy(cudaStream_t stream) {
     std::printf("\n--- Suite 65: Round 30 FITQ2 TP=2 GDP WY (Paired-Col Prep + 80-CTA cp.async Scan) ---\n");
     constexpr int H = 20;
@@ -16979,6 +17051,7 @@ int main(int argc, char** argv) {
     }
     if (only_65) {
         test_fitq2_round30_gdp_wy(stream);
+        test_gdp_ks_h20(stream);
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -17084,6 +17157,7 @@ int main(int argc, char** argv) {
     test_rdma_ar_wide_v2_exactness(stream);
     test_fitq2_round29_kernels(stream);
     test_fitq2_round30_gdp_wy(stream);
+    test_gdp_ks_h20(stream);
     test_fitq2_round30_tp2_owned_wide(stream);
     test_fitq2_round31_p1_owner_shared_w2(stream);
     test_fitq2_round32_5cpq(stream);
