@@ -225,6 +225,8 @@ Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2
 
 Measured on single-host **2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`SM120`, 2× 96 GiB VRAM)** over PCIe Gen5 Direct-VRAM P2P (`--tp 2`, `NC_LOCAL_P2P=1`, `NC_FITQ2_RAGGED_M128=1`, `MTP=3`, `vision=True`, `1M` max context / `1.16M` paged FP8 KV pool).
 
+> **Two GPUs in one machine:** start one process per GPU: `--rank 0 --device 0` and `--rank 1 --device 1`, or `CUDA_VISIBLE_DEVICES=0` for rank 0 and `CUDA_VISIBLE_DEVICES=1` for rank 1. Both must run on the same host (or in the same container). `[p2p] Rank ... ACTIVE` in the log shows that the direct link is used.
+
 > **Note:** `./start-flash-fitq-tp2.sh` and `./start-flash-fitq-tp4.sh` default to **`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw`**. To run a `3.4bpw-no-zeros` ragged checkpoint on 2× Spark, pass `MODEL_DIR=/path/to/NemoChonk-Flash-422B-...-FITQ2-3.4bpw-no-zeros ./start-flash-fitq-tp2.sh` — the engine auto-detects both uniform `3.5bpw` and ragged `3.4bpw-no-zeros` checkpoints at load time.
 
 ### TP=2 — `NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.4bpw-no-zeros`
