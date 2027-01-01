@@ -4,6 +4,7 @@
 Usage:
     build_rank_local.py build --source <checkpoint dir> --out <new dir> --rank <r> [--ranks <2|4|8>]
     build_rank_local.py check --dir <set> [--source <checkpoint dir>]
+    build_rank_local.py fanout --source <checkpoint dir> --out <new dir> [--print] <box> [<box> ...]
 
 A rank set is a folder with the checkpoint's files under their names. Only the target model's expert
 tensors (`layers.<i>.experts.<j>`, `w1` and `w2`, weight and scale) are cut to one rank's part: `w1` and
@@ -24,7 +25,16 @@ refuses and says so.
 `check` verifies a set on its own: the manifest, the size and hash of every file, and the stored shape of
 every cut tensor. With `--source` it also compares every tensor byte for byte with the source.
 
-Standard library only.
+`fanout` builds and checks the sets of all boxes of a cluster from one machine. The boxes are ssh
+destinations in rank order: the first is rank 0 and their number (2, 4 or 8) is the rank count. On each
+box, one after another, it runs `build` for that box's rank and then `check --source`, as
+`ssh -o BatchMode=yes <box> python3 - <arguments>` with this file on standard input. So a box needs
+`python3` and the whole checkpoint under `--source`, for example as a network mount, and nothing of the
+repository; `--source` and `--out` are the same paths on every box. It never waits for typed input: a box
+that asks for a password counts as failed. It stops at the first box that fails and contacts no later
+one. With `--print` it contacts no box and prints the command lines instead.
+
+Standard library only; `fanout` also needs the `ssh` program of the machine it is started on.
 """
 
 from __future__ import annotations
@@ -35,8 +45,10 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import BinaryIO
@@ -442,6 +454,61 @@ def check(directory: Path, source: Path | None) -> None:
         logger.info("%d tensors equal the source", compare_with_source(directory, source, manifest, headers, cuts))
 
 
+def fanout_commands(boxes: list[str], source: str, out: str) -> list[tuple[str, int, str, list[str]]]:
+    """Return the fan-out's commands in the order they run, as (box, rank, "build" or "check", argument list of ssh).
+
+    The box at place `i` is rank `i` and the number of boxes is the rank count. Every folder name is quoted for the
+    box's shell, which gets the words behind the box joined by spaces as one line.
+    Raises RankLocalError for a number of boxes other than 2, 4 or 8, a box named twice or like an option, and an empty folder name.
+    """
+    ranks = len(boxes)
+    if ranks not in RANK_COUNTS:
+        raise RankLocalError(
+            f"{ranks} boxes given: the boxes are the ranks, and a rank count must be one of {', '.join(map(str, RANK_COUNTS))}"
+        )
+    for box in boxes:
+        if not box or box.startswith("-") or boxes.count(box) > 1:
+            raise RankLocalError(f"box {box!r} is empty, starts with '-' or is named twice: every rank needs a box of its own")
+    if not source or not out:
+        raise RankLocalError("--source and --out must not be empty")
+    ssh = ["ssh", "-o", "BatchMode=yes"]  # BatchMode: never ask for a password, fail instead
+    commands = []
+    for rank, box in enumerate(boxes):
+        build_words = ["build", "--source", shlex.quote(source), "--out", shlex.quote(out), "--rank", str(rank), "--ranks", str(ranks)]
+        check_words = ["check", "--dir", shlex.quote(out), "--source", shlex.quote(source)]
+        commands.append((box, rank, "build", [*ssh, box, "python3", "-", *build_words]))
+        commands.append((box, rank, "check", [*ssh, box, "python3", "-", *check_words]))
+    return commands
+
+
+def fanout(boxes: list[str], source: str, out: str, print_only: bool) -> None:
+    """Build and check every box's set over ssh, one box after another in rank order, or only print the command lines.
+
+    Each command sends this file to the box's `python3` on standard input. Raises RankLocalError when the boxes are
+    refused, before any of them is contacted, and at the first box whose `build` or `check` fails; OSError when `ssh`
+    cannot be started.
+    """
+    commands = fanout_commands(boxes, source, out)
+    own_file = globals().get("__file__")
+    if not own_file or not Path(own_file).is_file():
+        raise RankLocalError("fanout must be started from the tool's file, which it sends to every box")
+    if print_only:
+        for _box, _rank, _step, words in commands:
+            print(f"{shlex.join(words)} < {shlex.quote(str(own_file))}")
+        return
+    tool = Path(own_file).read_bytes()
+    ranks = len(boxes)
+    for box, rank, step, words in commands:
+        logger.info("box %s = rank %d of %d: %s", box, rank, ranks, step)
+        done = subprocess.run(words, input=tool, check=False)  # no time limit: a set takes as long as its copy
+        if done.returncode != 0:
+            raise RankLocalError(
+                f"box {box} (rank {rank} of {ranks}): {step} failed with exit code {done.returncode}; "
+                "no later box was contacted, and the sets of the boxes before it stay"
+            )
+    logger.info("%d boxes hold their set at %s", ranks, out)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the chosen command; return 0 on success and 1 when it refuses or finds a difference."""
     parser = argparse.ArgumentParser(description="Build or check one rank's weight set of a lossless NemoChonk checkpoint.")
@@ -456,11 +523,18 @@ def main(argv: list[str] | None = None) -> int:
     check_args = commands.add_parser("check", help="re-read a set and compare it with its rank-local.json")
     check_args.add_argument("--dir", type=Path, required=True, help="the set")
     check_args.add_argument("--source", type=Path, help="also compare every tensor's bytes with this whole checkpoint")
+    fanout_args = commands.add_parser("fanout", help="build and check the sets of all boxes over ssh, one box after another")
+    fanout_args.add_argument("--source", required=True, help="the whole checkpoint, under the same path on every box (only read)")
+    fanout_args.add_argument("--out", required=True, help="the new set, the same path on every box; refused on a box where it exists")
+    fanout_args.add_argument("--print", action="store_true", dest="print_only", help="contact no box, print the command lines")
+    fanout_args.add_argument("boxes", nargs="+", metavar="box", help="ssh destinations in rank order: 2, 4 or 8 of them, the first is rank 0")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.command == "build":
             build(args.source, args.out, args.rank, args.ranks)
+        elif args.command == "fanout":
+            fanout(args.boxes, args.source, args.out, args.print_only)
         else:
             check(args.dir, args.source)
     except (RankLocalError, OSError) as error:

@@ -6,6 +6,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 
 ### Added
 - **Per-rank weight sets (`scripts/build_rank_local.py`):** `build` writes one tensor-parallel rank's set of a lossless Flash checkpoint (the trunk's expert tensors cut to that rank's part, everything else whole, `~90 GiB` instead of `~241 GiB` per box at TP=4) with its manifest `rank-local.json`, and `check` re-reads a set against the manifest and optionally byte for byte against the whole checkpoint. The weight loader reads expert tensors stored whole or cut, and the engine refuses a set whose `rank-local.json` names another rank, rank count or format version, an unfinished set, and cut tensors without a manifest (`include/nc_expert_slice.h`, `include/nc_rank_set.h`). Host tests: `test_expert_slice`, `test_rank_set`, `tests/test_build_rank_local.py`.
+  - `fanout` builds and checks the sets of all boxes of a cluster with one command: the boxes are ssh destinations in rank order (2, 4 or 8 of them), and each gets `build` for its rank and then `check` against the whole checkpoint, one box after another, with the tool sent over `ssh` on standard input. `--print` shows the command lines without contacting a box. Proven by its host test `tests/test_rank_local_fanout.py` and `--print` only, never run against real boxes.
 
 ## v1.1 — 2026-12-30
 

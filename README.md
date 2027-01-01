@@ -413,6 +413,18 @@ python3 scripts/build_rank_local.py check --dir /models/flash-rank1 --source /mn
 
 The tool needs only the Python standard library (no `numpy`). Each set carries a manifest `rank-local.json` (format version, rank, rank count, size and hash of every file, one record per cut tensor) and an empty `.complete` file that is written last.
 
+To build and check the sets of **all boxes with one command**, use `fanout` from any machine that reaches the boxes over `ssh`. The boxes are ssh destinations in rank order: the first is rank `0`, and their number (`2`, `4` or `8`) is the rank count, so there is no `--ranks` here:
+
+```bash
+# Preview: contacts no box, writes nothing, prints one build and one check command line per box
+python3 scripts/build_rank_local.py fanout --source /mnt/ckpt --out /models/flash-rank --print spark1 spark2 spark3 spark4
+
+# Build and check: spark1 gets rank 0, spark2 rank 1, ... one box after another
+python3 scripts/build_rank_local.py fanout --source /mnt/ckpt --out /models/flash-rank spark1 spark2 spark3 spark4
+```
+
+On each box it runs `build` for that box's rank and then `check --source`, as `ssh -o BatchMode=yes <box> python3 - ...` with the tool itself on standard input. A box therefore needs only `python3` and the whole checkpoint under the `--source` path, for example as a network mount; it needs nothing of this repository, and `--source` and `--out` are the same paths on every box. The boxes are done one after another, so the whole checkpoint has one reader at a time. `fanout` never waits for typed input: a box that asks for a password counts as failed (set up key-based `ssh` first). It stops at the first box whose `build` or `check` fails, names that box and contacts no later one; the sets of the boxes before it stay. Started again it does not skip a finished box (`build` refuses a folder that exists), so finish the remaining boxes with their command lines from `--print`. `fanout` was proven by its host test (`tests/test_rank_local_fanout.py`, with a stand-in for `ssh`) and by `--print` only; the contributor never ran it against real boxes, whose sets were built one by one with `build`.
+
 Start each rank with **its own set as its model folder**, e.g. `--model-dir /models/flash-rank1 --tp 4 --rank 1` for rank 1. A whole checkpoint without `rank-local.json` still loads, and every rank gets the same bytes as before; new is that the expert loader checks the stored shape of every expert tensor on that path too (see the limits below). A set holds the checkpoint's files only (weight shards, index, `params.json`, `tekken.json`); anything else kept in the checkpoint folder, such as the PCA sidecar `nc_pca256.bin`, is not copied into it, so pass `--pca-sidecar` with its own path — where the LM head is sharded across the TP ranks, a sidecar that fails to load ends the load on that rank.
 
 The engine **refuses a set of another rank**: before the first weight is read it compares `rank-local.json` with its own `--rank` / `--tp` and ends the load with one `[loader]` line when the rank, the rank count or the format version differ, when the manifest cannot be read or lacks one of the three, or when `.complete` is missing. A cut expert tensor in a folder without a manifest is refused as well, as is an expert tensor whose shape is neither the whole nor the cut one.
