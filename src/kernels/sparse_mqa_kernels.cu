@@ -7738,6 +7738,15 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
         kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
 }
 
+bool decode_attn_splitk_enabled(int n_heads, int total_rows) {
+    static const bool enabled = []() {
+        const char* e = std::getenv("NC_DECODE_ATTN_SPLITK");
+        return !e || std::atoi(e) != 0;
+    }();
+    return enabled && (n_heads == 16 || n_heads == 8) &&
+           total_rows > 0 && total_rows <= DEC_MAX_ROWS;
+}
+
 void launch_sparse_mqa_fp8_attn_lanes_dev(
     const __nv_bfloat16* qkv,
     const SmqaLaneBatch* d_batch,
@@ -7748,18 +7757,13 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     cudaStream_t stream,
     bool long_ctx,
     int total_rows,
-    int n_heads)
+    int n_heads,
+    bool short_ctx_splitk)
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
 
-    static int s_decode_attn_splitk = -1;
-    if (s_decode_attn_splitk < 0) {
-        const char* e = std::getenv("NC_DECODE_ATTN_SPLITK");
-        s_decode_attn_splitk = (e && std::atoi(e) == 0) ? 0 : 1;
-    }
-
-    int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
-    bool can_splitk = (n_heads == 16 || n_heads == 8) && long_ctx && (s_decode_attn_splitk != 0) && (eff_rows <= DEC_MAX_ROWS);
+    const int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
+    bool can_splitk = (long_ctx || short_ctx_splitk) && decode_attn_splitk_enabled(n_heads, eff_rows);
     if (can_splitk && !g_dsa_dec.ready) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {

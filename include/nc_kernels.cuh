@@ -1127,6 +1127,9 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     int num_lanes, int max_rows, int cache_layer_idx,
     cudaStream_t stream);
 
+// Shared by eager staging and device dispatch so disabling split-K also skips the upload.
+bool decode_attn_splitk_enabled(int n_heads, int total_rows);
+
 void launch_sparse_mqa_fp8_attn_lanes_dev(
     const __nv_bfloat16* qkv,
     const SmqaLaneBatch* d_batch,
@@ -1137,7 +1140,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     cudaStream_t stream,
     bool long_ctx = false,
     int total_rows = 0,
-    int n_heads = 16);
+    int n_heads = 16,
+    bool short_ctx_splitk = false);
 
 // ============================================================================
 // 5. Latent Shortcut MoE (512 Experts, Top-10, MXFP4) (src/kernels/moe_kernels.cu)

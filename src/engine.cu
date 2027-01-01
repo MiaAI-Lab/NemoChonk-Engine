@@ -2615,7 +2615,8 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
     int num_lanes,
     int total_rows,
     __nv_bfloat16* out,
-    bool defer_allreduce)
+    bool defer_allreduce,
+    bool allow_short_splitk)
 {
     const auto& cfg = weights_.cfg;
     const int tp = weights_.rt.tp_world;
@@ -2655,7 +2656,10 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
     const bool prefer_per_lane_dense_smqa =
         (total_rows > 512) && !need_dsa_q &&
         (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
-    if (env_batched_smqa && !prefer_per_lane_dense_smqa && num_lanes > 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) {
+    const bool short_splitk = allow_short_splitk && cfg.is_nano() && !need_dsa_q &&
+                              decode_attn_splitk_enabled(n_heads_loc, total_rows);
+    if (env_batched_smqa && !prefer_per_lane_dense_smqa &&
+        (num_lanes > 1 || short_splitk) && num_lanes <= SmqaLaneBatch::MAX_LANES) {
         SmqaLaneBatch batch{};
         batch.num_lanes  = num_lanes;
         batch.max_rows   = 0;
@@ -2687,9 +2691,20 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
         }
         launch_sparse_mqa_write_fp8_kv_strided_lanes(
             scratch_.smqa_qkv, qkv_local, q_local, batch, main_stream_);
-        launch_sparse_mqa_fp8_attn_lanes(
-            scratch_.smqa_qkv, batch, scratch_.idx_topk,
-            scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, n_heads_loc);
+        if (short_splitk) {
+            // Eager KV pointers already include the layer offset. Reuse the
+            // trunk descriptor in stream order, staging the stack batch first.
+            auto* d_batch = scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT;
+            upload_ring_.upload(d_batch, &batch, sizeof(batch), main_stream_);
+            launch_sparse_mqa_fp8_attn_lanes_dev(
+                scratch_.smqa_qkv, d_batch, num_lanes, batch.max_rows, /*cache_layer_idx=*/0,
+                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_,
+                /*long_ctx=*/false, total_rows, n_heads_loc, /*short_ctx_splitk=*/true);
+        } else {
+            launch_sparse_mqa_fp8_attn_lanes(
+                scratch_.smqa_qkv, batch, scratch_.idx_topk,
+                scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, n_heads_loc);
+        }
     } else {
         for (int l = 0; l < num_lanes; ++l) {
             const auto& ln = lanes[l];
@@ -8004,7 +8019,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                 d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
             launch_sparse_mqa_fp8_attn_lanes_dev(
                 scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
-                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows);
+                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows,
+                /*n_heads=*/16, /*short_ctx_splitk=*/true);
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -11628,7 +11644,8 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
         scratch_.smqa_qkv, 4608, 4096, d_smqa_batch, B_d, 1, 8, main_stream_);
     launch_sparse_mqa_fp8_attn_lanes_dev(
         scratch_.smqa_qkv, d_smqa_batch, B_d, 1, 8,
-        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d);
+        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d,
+        /*n_heads=*/16, /*short_ctx_splitk=*/true);
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 
@@ -11930,8 +11947,10 @@ void NemoChonkEngine::forward_trunk_lanes(
             run_gdp_layer_lanes(blk.gdp, blk.spec.gdp_idx, scratch_.normed_a,
                                 lanes, num_lanes, total_rows, record_spec_snapshots, scratch_.mixer_out, defer_mixer_ar);
         } else {
+            // Packed prefill passes allow_graph=false, even for small batches.
             run_sparse_mqa_layer_lanes(blk.smqa, blk.spec.smqa_idx, scratch_.normed_a,
-                                       lanes, num_lanes, total_rows, scratch_.mixer_out, defer_mixer_ar);
+                                       lanes, num_lanes, total_rows, scratch_.mixer_out,
+                                       defer_mixer_ar, /*allow_short_splitk=*/allow_graph);
         }
 
         const __nv_bfloat16* next_r1_logit = nullptr;
@@ -12243,7 +12262,8 @@ void NemoChonkEngine::forward_mtp_lanes(
             }
         }
         run_sparse_mqa_layer_lanes(mtp.smqa, cfg.n_smqa_layers(), scratch_.normed_a,
-                                   lanes, num_lanes, total_rows, scratch_.mixer_out, /*defer_allreduce=*/true);
+                                   lanes, num_lanes, total_rows, scratch_.mixer_out,
+                                   /*defer_allreduce=*/true, /*allow_short_splitk=*/true);
         if (ov_moe) {
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, moe_done_ev_, 0));
         } else if (shard_pre) {
@@ -12294,7 +12314,9 @@ void NemoChonkEngine::forward_mtp_lanes(
         NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
     }
 
-    run_sparse_mqa_layer_lanes(mtp.smqa, cfg.n_smqa_layers(), scratch_.normed_a, lanes, num_lanes, total_rows, scratch_.mixer_out);
+    run_sparse_mqa_layer_lanes(mtp.smqa, cfg.n_smqa_layers(), scratch_.normed_a,
+                               lanes, num_lanes, total_rows, scratch_.mixer_out,
+                               /*defer_allreduce=*/false, /*allow_short_splitk=*/true);
 
     launch_add_rmsnorm(scratch_.mixer_out, scratch_.mtp_res, mtp.ffn_norm,
                        scratch_.normed_ffn, total_rows, cfg.dim, cfg.norm_eps, main_stream_);

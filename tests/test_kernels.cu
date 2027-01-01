@@ -4,6 +4,7 @@
 #include <cfloat>
 #include "nc_shm_ring.h"
 #include "nc_types.h"
+#include "nc_upload_ring.h"
 #include "nc_vision.h"
 #include "nc_weights.h"
 
@@ -4121,6 +4122,73 @@ void test_round6_long_decode(cudaStream_t stream, bool run_bench = true) {
         check_pass("R6 Bet2 Graphed Split-K TC Sparse MQA vs Scalar Parity (C=2, L=16K)", max_attn_diff < 2e-3 && rmse < 3e-4, rmse, "rmse");
 
         cudaGraphExecDestroy(exec);
+
+        // Dense short contexts skip the indexer. Poison its output and replay
+        // the same graph across tile boundaries and the last dense position.
+        NC_CUDA_CHECK(cudaMemsetAsync(d_topk_ref, 0xff, R_TOT * TOPK * sizeof(int32_t), stream));
+        PinnedUploadRing uploads;
+        const char* splitk = std::getenv("NC_DECODE_ATTN_SPLITK");
+        const bool disabled = splitk && std::atoi(splitk) == 0;
+        for (int lanes : {1, 2}) { // 12 splits for one lane, 8 for mixed rows
+            const int rows = lanes == 1 ? 1 : R_TOT;
+            const int max_rows = lanes == 1 ? 1 : 4;
+            cudaGraph_t short_graph = nullptr;
+            cudaGraphExec_t short_exec = nullptr;
+            NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch_sparse_mqa_fp8_attn_lanes_dev(
+                d_qkv, d_sb, lanes, max_rows, 0, d_topk_ref, d_out_r6, TOPK, stream,
+                /*long_ctx=*/false, rows, /*n_heads=*/16, /*short_ctx_splitk=*/true);
+            NC_CUDA_CHECK(cudaStreamEndCapture(stream, &short_graph));
+            size_t nodes = 0;
+            NC_CUDA_CHECK(cudaGraphGetNodes(short_graph, nullptr, &nodes));
+            cudaGraphNode_t root = nullptr;
+            size_t roots = 1;
+            NC_CUDA_CHECK(cudaGraphGetRootNodes(short_graph, &root, &roots));
+            cudaKernelNodeParams first{};
+            NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(root, &first));
+            const unsigned expected_x = disabled ? max_rows : (lanes == 1 ? 12 : 8);
+            check_pass("Short decode dispatch (scalar or split + merge)",
+                       nodes == (disabled ? 1u : 2u) && first.gridDim.x == expected_x,
+                       first.gridDim.x, "grid.x");
+            NC_CUDA_CHECK(cudaGraphInstantiate(&short_exec, short_graph, nullptr, nullptr, 0));
+            NC_CUDA_CHECK(cudaGraphDestroy(short_graph));
+
+            std::vector<__nv_bfloat16> ref(rows * 4096), got(rows * 4096);
+            const size_t bytes = ref.size() * sizeof(__nv_bfloat16);
+            for (int len : {31, 32, 127, 512, TOPK - 1, TOPK}) {
+                SmqaLaneBatch sb{};
+                sb.num_lanes = lanes;
+                sb.max_rows = max_rows;
+                sb.total_rows = rows;
+                for (int l = 0; l < lanes; ++l) {
+                    sb.row0[l] = l * max_rows;
+                    sb.rows[l] = l == 0 ? max_rows : rows - max_rows;
+                    sb.start_pos[l] = len - sb.rows[l];
+                    sb.kv_cache[l] = kv_buf[l];
+                }
+                launch_sparse_mqa_fp8_attn_lanes(d_qkv, sb, d_topk_ref, d_out_ref, TOPK, stream);
+                uploads.upload(d_sb, &sb, sizeof(sb), stream);
+                NC_CUDA_CHECK(cudaMemsetAsync(d_out_r6, 0xff, bytes, stream));
+                NC_CUDA_CHECK(cudaGraphLaunch(short_exec, stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                NC_CUDA_CHECK(cudaMemcpy(ref.data(), d_out_ref, bytes, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(got.data(), d_out_r6, bytes, cudaMemcpyDeviceToHost));
+                double peak = 0.0, sum = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const double diff = std::abs(double(__bfloat162float(ref[i])) - __bfloat162float(got[i]));
+                    peak = std::max(peak, diff);
+                    sum += diff * diff;
+                }
+                const double err = std::sqrt(sum / ref.size());
+                char label[96];
+                std::snprintf(label, sizeof(label), "Short decode vs scalar (C=%d, L=%d)", lanes, len);
+                const bool ok = disabled ? std::memcmp(ref.data(), got.data(), bytes) == 0
+                                         : peak < 2e-3 && err < 3e-4;
+                check_pass(label, ok, err, "rmse");
+            }
+            NC_CUDA_CHECK(cudaGraphExecDestroy(short_exec));
+        }
+
         for (int l = 0; l < 2; ++l) { cudaFree(kv_buf[l]); cudaFree(idx_buf[l]); }
         cudaFree(d_qkv); cudaFree(d_out_ref); cudaFree(d_out_r6); cudaFree(d_iq8); cudaFree(d_iwt);
         cudaFree(d_scores_ref); cudaFree(d_scores_r6); cudaFree(d_topk_ref); cudaFree(d_topk_r6);
