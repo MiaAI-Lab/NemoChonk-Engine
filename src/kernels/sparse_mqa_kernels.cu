@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "nc_rdma.h"
 
 #include <algorithm>
 #include <cmath>
@@ -4280,7 +4281,8 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
     int cache_layer_idx,
     float* __restrict__ scores,
     int topk,
-    const DsaLaneSplitPlan* d_lane_split)
+    const DsaLaneSplitPlan* d_lane_split,
+    DsaCut4Part part)
 {
     const SmqaLaneBatch& batch = *d_batch;
     const int l = blockIdx.y;
@@ -4292,8 +4294,10 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
     const int lane_max_valid = start_pos + R;
     if (lane_max_valid <= topk) return;
 
-    const int total_tiles = (lane_max_valid + 31) >> 5;
-    const int tile_start  = blockIdx.x;
+    // part.rank < 0: tiles 0 .. (lane_max_valid + 31) / 32, else this box's quarter of a long conversation.
+    const DsaCut4Range tiles = dsa_cut4_tiles(part, start_pos, R, topk);
+    const int total_tiles = tiles.end;
+    const int tile_start  = tiles.beg + static_cast<int>(blockIdx.x);
     if (tile_start >= total_tiles) return;
 
     const int row0 = batch.row0[l];
@@ -4746,12 +4750,15 @@ __global__ void dsa_indexer_score_lanes_dev_shared_kernel_cutlass(
 }
 
 // 2B.2: Fixed-Grid 11-Bit Striped Parallel Radix Selector (4 tiny graph-safe kernels, 2 passes in L2!)
+// `part` limits all four to one box's quarter of a cut conversation (nc_dsa_cut4.h); a quarter with fewer than
+// topk entries gives all of them, the missing places get index -1.
 __global__ void dsa_decode_hist11_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     uint32_t* __restrict__ stripe_hist, // [DEC_MAX_ROWS, DEC_STRIPES, DEC_HIST_BINS]
     int topk,
-    const DsaLaneSplitPlan* d_lane_split)
+    const DsaLaneSplitPlan* d_lane_split,
+    DsaCut4Part part)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
@@ -4760,7 +4767,8 @@ __global__ void dsa_decode_hist11_kernel_cutlass(
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
     if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
-    int valid_len = batch.start_pos[l] + t + 1;
+    const DsaCut4Range span = dsa_cut4_row_tokens(part, batch.start_pos[l], batch.rows[l], t, topk);
+    int valid_len = span.end - span.beg;
     if (valid_len <= topk) return;
 
     __shared__ uint32_t s_hist[DEC_HIST_BINS]; // 8,192 B
@@ -4772,7 +4780,7 @@ __global__ void dsa_decode_hist11_kernel_cutlass(
     int j_end = j_beg + chunk;
     if (j_end > valid_len) j_end = valid_len;
     if (j_beg < j_end) {
-        const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride;
+        const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride + span.beg;
         int len = j_end - j_beg;
         int len_round = (len + 31) & ~31;
         for (int off = threadIdx.x; off < len_round; off += blockDim.x) {
@@ -4796,7 +4804,8 @@ __global__ void dsa_decode_reduce_hist_kernel_cutlass(
     uint32_t* __restrict__ cand_cnt,
     int32_t* __restrict__ topk_indices,
     int topk,
-    const DsaLaneSplitPlan* d_lane_split)
+    const DsaLaneSplitPlan* d_lane_split,
+    DsaCut4Part part)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
@@ -4804,11 +4813,12 @@ __global__ void dsa_decode_reduce_hist_kernel_cutlass(
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
     if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
-    int valid_len = batch.start_pos[l] + t + 1;
+    const DsaCut4Range span = dsa_cut4_row_tokens(part, batch.start_pos[l], batch.rows[l], t, topk);
+    int valid_len = span.end - span.beg;
 
     if (valid_len <= topk) {
         int32_t* dst = topk_indices + static_cast<int64_t>(g_row) * topk;
-        for (int i = threadIdx.x; i < topk; i += blockDim.x) dst[i] = (i < valid_len) ? i : -1;
+        for (int i = threadIdx.x; i < topk; i += blockDim.x) dst[i] = (i < valid_len) ? span.beg + i : -1;
         if (threadIdx.x == 0) top11_thresh[g_row] = 0xFFFFFFFFu;
         return;
     }
@@ -4852,7 +4862,8 @@ __global__ void dsa_decode_collect_kernel_cutlass(
     int32_t* __restrict__ topk_indices,
     DsaCand* __restrict__ dec_cand,
     int topk,
-    const DsaLaneSplitPlan* d_lane_split)
+    const DsaLaneSplitPlan* d_lane_split,
+    DsaCut4Part part)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
@@ -4864,14 +4875,15 @@ __global__ void dsa_decode_collect_kernel_cutlass(
     uint32_t b_thresh = top11_thresh[g_row];
     if (b_thresh == 0xFFFFFFFFu) return;
 
-    int valid_len = batch.start_pos[l] + t + 1;
+    const DsaCut4Range span = dsa_cut4_row_tokens(part, batch.start_pos[l], batch.rows[l], t, topk);
+    int valid_len = span.end - span.beg;
     int chunk = (valid_len + DEC_STRIPES - 1) / DEC_STRIPES;
     int j_beg = s * chunk;
     int j_end = j_beg + chunk;
     if (j_end > valid_len) j_end = valid_len;
     if (j_beg >= j_end) return;
 
-    const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride;
+    const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride + span.beg;
     int32_t* dst = topk_indices + static_cast<int64_t>(g_row) * topk;
     DsaCand* c_dst = dec_cand + static_cast<size_t>(g_row) * DEC_CAND_CAP;
 
@@ -4894,7 +4906,7 @@ __global__ void dsa_decode_collect_kernel_cutlass(
             if (lane == 0) base = atomicAdd(&out_cnt[g_row], static_cast<uint32_t>(w_cnt));
             base = __shfl_sync(0xffffffffu, base, 0);
             if (is_gt && base + w_off < static_cast<uint32_t>(topk)) {
-                dst[base + w_off] = j;
+                dst[base + w_off] = span.beg + j;
             }
         }
 
@@ -4906,7 +4918,7 @@ __global__ void dsa_decode_collect_kernel_cutlass(
             if (lane == 0) base = atomicAdd(&cand_cnt[g_row], static_cast<uint32_t>(w_cnt));
             base = __shfl_sync(0xffffffffu, base, 0);
             if (is_eq && base + w_off < static_cast<uint32_t>(DEC_CAND_CAP)) {
-                c_dst[base + w_off] = DsaCand{sc, static_cast<uint32_t>(j)};
+                c_dst[base + w_off] = DsaCand{sc, static_cast<uint32_t>(span.beg + j)};
             }
         }
     }
@@ -4921,7 +4933,8 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
     const DsaCand* __restrict__ dec_cand,
     int32_t* __restrict__ topk_indices,
     int topk,
-    const DsaLaneSplitPlan* d_lane_split)
+    const DsaLaneSplitPlan* d_lane_split,
+    DsaCut4Part part)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
@@ -4996,8 +5009,9 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
         }
     } else {
         // Rare overflow path (e.g., >32,768 elements share the exact top-11-bit boundary bin, like all-0s!)
-        int valid_len = batch.start_pos[l] + t + 1;
-        const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride;
+        const DsaCut4Range span = dsa_cut4_row_tokens(part, batch.start_pos[l], batch.rows[l], t, topk);
+        int valid_len = span.end - span.beg;
+        const float* row = scores + static_cast<int64_t>(g_row) * batch.score_stride + span.beg;
         for (int shift = 16; shift >= 0; shift -= 8) {
             if (threadIdx.x < 256) hist[threadIdx.x] = 0u;
             __syncthreads();
@@ -5029,7 +5043,7 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
             uint32_t ord = float_to_ord(row[j]);
             if ((ord >> 21) == b_thresh && ord > thresh) {
                 uint32_t pos = atomicAdd(&write_cnt, 1u);
-                if (pos < need) dst[pos] = j;
+                if (pos < need) dst[pos] = span.beg + j;
             }
         }
         __syncthreads();
@@ -5037,7 +5051,7 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
             uint32_t ord = float_to_ord(row[j]);
             if ((ord >> 21) == b_thresh && ord == thresh) {
                 uint32_t pos = atomicAdd(&write_cnt, 1u);
-                if (pos < need) dst[pos] = j;
+                if (pos < need) dst[pos] = span.beg + j;
             }
         }
     }
@@ -7652,6 +7666,15 @@ void launch_dsa_lane_split_build(
         d_batch, d_plan, rank, topk, min_l, host_ok);
 }
 
+bool decode_dsa_wide_enabled() {
+    static int s_decode_dsa_wide = -1;
+    if (s_decode_dsa_wide < 0) {
+        const char* e = std::getenv("NC_DECODE_DSA_WIDE");
+        s_decode_dsa_wide = (e && std::atoi(e) == 0) ? 0 : 1;
+    }
+    return s_decode_dsa_wide != 0;
+}
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -7666,13 +7689,10 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     const DsaSharedPlan* d_shared_plan,
     int dsa_n_heads,
     DsaLaneSplitPlan* d_lane_split,
-    int lane_split_rank)
+    int lane_split_rank,
+    int cut4_min_l)
 {
-    static int s_decode_dsa_wide = -1;
-    if (s_decode_dsa_wide < 0) {
-        const char* e = std::getenv("NC_DECODE_DSA_WIDE");
-        s_decode_dsa_wide = (e && std::atoi(e) == 0) ? 0 : 1;
-    }
+    const int s_decode_dsa_wide = decode_dsa_wide_enabled() ? 1 : 0;
     static int s_dsa_shared_prefix = -1;
     if (s_dsa_shared_prefix < 0) {
         const char* e = std::getenv("NC_DSA_SHARED_PREFIX");
@@ -7698,6 +7718,13 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         launch_dsa_lane_split_build(
             d_batch, d_lane_split, lane_split_rank, topk,
             s_dsa_lane_split_min_l, split_host_ok ? 1 : 0, stream);
+    }
+    // Search cut in four (nc_dsa_cut4.h): lane_split_rank scores and picks its quarter. It needs no plan, and a step
+    // that has one is the TP=2 split's.
+    DsaCut4Part cut4_part; // rank < 0: the whole search
+    if (cut4_min_l > 0 && d_lane_split == nullptr && lane_split_rank >= 0 && lane_split_rank < DSA_CUT4_WORLD) {
+        cut4_part.rank  = lane_split_rank;
+        cut4_part.min_l = cut4_min_l;
     }
 
 
@@ -7738,16 +7765,16 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
         dim3 rgrid(max_rows, num_lanes);
         dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
+            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split, DsaCut4Part{});
         dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
+            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split, DsaCut4Part{});
         dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
+            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split, DsaCut4Part{});
         dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
+            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split, DsaCut4Part{});
         return;
     }
 
@@ -7771,8 +7798,9 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
             dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
-                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk, d_lane_split);
+                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk, d_lane_split, cut4_part);
         } else {
+            cut4_part = DsaCut4Part{}; // only the wide search can be cut
             dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         }
@@ -7780,16 +7808,16 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
             dim3 rgrid(max_rows, num_lanes);
             dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
+                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split, cut4_part);
             dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
+                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split, cut4_part);
             dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
+                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split, cut4_part);
             dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
+                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split, cut4_part);
             return;
         }
     } else {
@@ -7799,6 +7827,46 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     dim3 topk_grid(max_rows, num_lanes);
     select_topk_radix_lanes_dev_kernel_cutlass<<<topk_grid, 256, 0, stream>>>(
         score_scratch, topk_indices, d_batch, topk);
+}
+
+bool dsa_search_cut4_applies(
+    const DsaCut4Cfg& cfg, const RdmaDevChannel& ch,
+    bool long_ctx, int num_lanes, int max_rows, int total_rows, int dsa_n_heads, int topk)
+{
+    return dsa_cut4_applies(cfg, ch.world, decode_dsa_wide_enabled() && g_dsa_dec.ready, long_ctx,
+                            num_lanes, max_rows, total_rows, dsa_n_heads, topk);
+}
+
+void launch_dsa_search_cut4_lanes_dev(
+    const DsaCut4Cfg& cfg,
+    const RdmaDevChannel& ch,
+    cudaEvent_t experts_unpacked_ev,
+    const uint8_t* q_fp8,
+    const float* weights,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    bool long_ctx,
+    float* score_scratch,
+    int32_t* topk_indices,
+    int topk,
+    cudaStream_t stream,
+    int total_rows,
+    int dsa_n_heads)
+{
+    const bool cut4 = dsa_search_cut4_applies(cfg, ch, long_ctx, num_lanes, max_rows, total_rows, dsa_n_heads, topk);
+    launch_dsa_indexer_score_topk_lanes_dev(
+        q_fp8, weights, d_batch, num_lanes, max_rows, cache_layer_idx, long_ctx,
+        score_scratch, topk_indices, topk, stream, total_rows, nullptr, dsa_n_heads,
+        nullptr, cut4 ? ch.rank : -1, cut4 ? cfg.min_l : 0);
+    if (!cut4) return;
+
+    // The channel carries one transfer after the other: every kernel takes its number from ch.seq, the last FINISHED
+    // transfer. The exchange must therefore stay behind the experts' transfer that another stream finishes.
+    if (experts_unpacked_ev != nullptr) {
+        NC_CUDA_CHECK(cudaStreamWaitEvent(stream, experts_unpacked_ev, 0));
+    }
+    launch_rdma_dsa_cut4_exchange(ch, score_scratch, d_batch, topk_indices,
+                                  (total_rows > 0) ? total_rows : num_lanes * max_rows, topk, cfg.min_l, stream);
 }
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(

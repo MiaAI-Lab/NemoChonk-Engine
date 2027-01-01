@@ -109,6 +109,9 @@ public:
     bool recv_from_worker(int worker_rank, void* buf, size_t nbytes);
     bool send_to_worker(int worker_rank, const void* buf, size_t nbytes);
     bool recv_from_master(void* buf, size_t nbytes);
+    // Start-up only, called by all ranks at the same point: gathers `nbytes` of every rank into all[rank * nbytes] on
+    // every rank. False if a rank did not answer within timeout_s, so a rank that never calls it cannot hold the others.
+    bool allgather_at_start(const void* mine, void* all, size_t nbytes, int timeout_s = 60);
 
     // Optional zero-cost-when-off AllReduce profiler (NC_PREFILL_PROFILE=1)
     void set_ar_prof(bool on) { ar_prof_on_ = on; ar_prof_nccl_ms_ = 0.0; ar_prof_rdma_ms_ = 0.0; ar_prof_nccl_n_ = 0; ar_prof_rdma_n_ = 0; }

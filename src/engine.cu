@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace nc {
 
@@ -851,6 +852,36 @@ void NemoChonkEngine::free_scratchpads() {
     scratch_.total_bytes = 0;
 }
 
+// NC_DECODE_DSA_CUT4 / NC_DECODE_DSA_CUT4_MIN_L (nc_dsa_cut4.h). The same on all ranks: see check_dsa_cut4_start.
+static const DsaCut4Cfg& env_dsa_cut4() {
+    static const DsaCut4Cfg cfg = parse_dsa_cut4_env(std::getenv("NC_DECODE_DSA_CUT4"),
+                                                     std::getenv("NC_DECODE_DSA_CUT4_MIN_L"));
+    return cfg;
+}
+
+// Ranks with different settings would wait for each other for ever or merge entries that were never sent, so they do not
+// start. Every rank gets the values of all ranks and comes to the same decision. Ends the process at once, as
+// TpCommunicator::link_closed does: the normal way out talks to the other ranks and could wait for one that is stuck.
+static void check_dsa_cut4_start(TpCommunicator& tp) {
+    DsaCut4Start mine;
+    mine.on    = env_dsa_cut4().on ? 1 : 0;
+    mine.min_l = env_dsa_cut4().min_l;
+    mine.wide  = decode_dsa_wide_enabled() ? 1 : 0;
+    std::printf("[dsa-cut4] Rank %d: NC_DECODE_DSA_CUT4=%d NC_DECODE_DSA_CUT4_MIN_L=%d NC_DECODE_DSA_WIDE=%d\n",
+                tp.rank(), mine.on, mine.min_l, mine.wide);
+    std::fflush(stdout);
+    std::vector<DsaCut4Start> all(static_cast<size_t>(tp.world()));
+    if (!tp.allgather_at_start(&mine, all.data(), sizeof(mine))) {
+        dprintf(2, "[dsa-cut4] FATAL: rank %d could not compare its settings with the other ranks.\n", tp.rank());
+        _exit(EXIT_FAILURE);
+    }
+    const std::string diff = dsa_cut4_start_error(all);
+    if (diff.empty()) return;
+    dprintf(2, "[dsa-cut4] FATAL: rank %d does not start, the settings must be the same on all ranks: %s.\n",
+            tp.rank(), diff.c_str());
+    _exit(EXIT_FAILURE);
+}
+
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     model_dir_ = rt.model_dir;
     device_ = detect_device(rt.cuda_device);
@@ -917,6 +948,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         if (!tp_.init(rt.tp_world, rt.tp_rank, rt.tp_master, rt.tp_master_port)) {
             return false;
         }
+        check_dsa_cut4_start(tp_);
     }
 
     RuntimeConfig rt_eff = rt;
@@ -8112,6 +8144,10 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     const int dsa_kw       = cfg.dsa_kw_dim();
     const int dense_h_loc  = cfg.local_dense_hidden(tp);
     const RdmaDevChannel& rdma = tp_.rdma_dev();
+    // Search cut in four (nc_dsa_cut4.h). It needs four ranks and the TP=2 split two, so never both.
+    const bool cut4_search = env_dsa_cut4().on &&
+        dsa_search_cut4_applies(env_dsa_cut4(), rdma, long_ctx, num_lanes, max_rows, total_rows,
+                                cfg.dsa_n_heads, cfg.dsa_topk);
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.wide_streams,
                            total_rows, cfg.dim, cfg.num_residual_streams, main_stream_);
@@ -8243,7 +8279,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
                 run_routed_moe_pre_ar_sharded_finish(
                     blk.moe, total_rows, moe_stream_, skip_f32_cvt_this_blk,
-                    (split_ar1 || split_req) ? dec_unpack_ev_ : nullptr);
+                    (split_ar1 || split_req || cut4_search) ? dec_unpack_ev_ : nullptr);
                 NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
             } else {
                 NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -8302,6 +8338,16 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
                     scratch_.idx_q_fp8, scratch_.idx_weights,
                     d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_, cfg.dsa_n_heads);
+                if (cut4_search) {
+                    // The search overlaps the experts' transfer that moe_stream_ finishes; its exchange stays behind
+                    // dec_unpack_ev_, because the channel carries one transfer after the other.
+                    launch_dsa_search_cut4_lanes_dev(
+                        env_dsa_cut4(), rdma, (overlap_moe_rdma && shard_pre) ? dec_unpack_ev_ : nullptr,
+                        scratch_.idx_q_fp8, scratch_.idx_weights,
+                        d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
+                        scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, total_rows,
+                        cfg.dsa_n_heads);
+                } else {
                 launch_dsa_indexer_score_topk_lanes_dev(
                     scratch_.idx_q_fp8, scratch_.idx_weights,
                     d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, true,
@@ -8312,6 +8358,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     launch_rdma_dsa_lane_topk_allgather(
                         tp_.rdma_dev(), d_smqa_batch, d_lane_split,
                         scratch_.idx_topk, cfg.dsa_topk, main_stream_);
+                }
                 }
             } else {
                 launch_dsa_indexer_cache_k_only_lanes_dev(
@@ -8586,6 +8633,10 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     const int qkv_local  = cfg.local_smqa_qkv_dim(tp);
     const int dsa_kw     = cfg.dsa_kw_dim();
     const int cache_idx  = cfg.n_smqa_layers();
+    // Search cut in four (nc_dsa_cut4.h). It needs four ranks and the TP=2 split two, so never both.
+    const bool cut4_search = env_dsa_cut4().on &&
+        dsa_search_cut4_applies(env_dsa_cut4(), tp_.rdma_dev(), long_ctx, B_d, 1, B_d,
+                                cfg.dsa_n_heads, cfg.dsa_topk);
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.mtp_embed,
                            B_d, cfg.dim, 1, main_stream_);
@@ -8645,7 +8696,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             NC_CUDA_CHECK(cudaStreamWaitEvent(moe_stream_, shortcut_ready_ev_, 0));
             run_routed_moe_pre_ar_sharded_finish(
                 mtp.moe, B_d, moe_stream_, false,
-                split_req ? dec_unpack_ev_ : nullptr);
+                (split_req || cut4_search) ? dec_unpack_ev_ : nullptr);
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         } else {
             NC_CUDA_CHECK(cudaEventRecord(shortcut_ready_ev_, main_stream_));
@@ -8674,6 +8725,16 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
             scratch_.idx_q_fp8, scratch_.idx_weights,
             d_smqa_batch, B_d, 1, cache_idx, main_stream_, cfg.dsa_n_heads);
+        if (cut4_search) {
+            // As in the trunk: with a shortcut norm the experts' transfer is still open on moe_stream_, and the
+            // exchange stays behind it. Without one the experts' transfer follows the mixer's AllReduce.
+            launch_dsa_search_cut4_lanes_dev(
+                env_dsa_cut4(), tp_.rdma_dev(), (has_shortcut && ov_moe && shard_pre) ? dec_unpack_ev_ : nullptr,
+                scratch_.idx_q_fp8, scratch_.idx_weights,
+                d_smqa_batch, B_d, 1, cache_idx, true,
+                scratch_.idx_scores, scratch_.idx_topk, cfg.dsa_topk, main_stream_, B_d,
+                cfg.dsa_n_heads);
+        } else {
         launch_dsa_indexer_score_topk_lanes_dev(
             scratch_.idx_q_fp8, scratch_.idx_weights,
             d_smqa_batch, B_d, 1, cache_idx, true,
@@ -8684,6 +8745,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
             launch_rdma_dsa_lane_topk_allgather(
                 tp_.rdma_dev(), d_smqa_batch, d_lane_split,
                 scratch_.idx_topk, cfg.dsa_topk, main_stream_);
+        }
         }
     } else {
         launch_dsa_indexer_cache_k_only_lanes_dev(
@@ -13953,7 +14015,8 @@ void allocate_multi_stream_depths_v3(
     bool cache_only_mtp,
     std::vector<int>& out_k,
     bool is_flash_tp = false,
-    bool is_fitq2_tp4 = false)
+    bool is_fitq2_tp4 = false,
+    const DsaCut4Cfg& cut4 = DsaCut4Cfg{})
 {
     const int B = static_cast<int>(in.size());
     out_k.assign(B, 0);
@@ -14050,6 +14113,8 @@ void allocate_multi_stream_depths_v3(
             if (in[b].cur_pos > 2048) long_ctx_k += static_cast<double>(in[b].cur_pos - 2048) * 1e-3;
         }
         dsa_ctx_ms = long_ctx_k * (is_spark ? 0.008 : 0.001); // ~1584 B/tok across 12 SMQA layers / GB10 vs PRO6000 BW
+        // A conversation whose search is cut in four costs this rank a quarter (nc_dsa_cut4.h).
+        if (cut4.on) dsa_ctx_ms = nc::dsa_ctx_cost_ms(B, [&](int b) { return in[b].cur_pos; }, is_spark, cut4);
     }
     const double c_dense   = dsa_ctx_ms + (use_fitq2_b58_cal
         ? (21.5 + 0.25 * static_cast<double>(B))
@@ -17012,7 +17077,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
                 env_pca_max_b, weights_.pca_draft_head.rank, env_pca_k, env_mtp_cache_only, used_k,
                 weights_.cfg.is_flash() && tp_.active(),
-                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4);
+                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4,
+                (tp_.rdma_active() && tp_.world() == DSA_CUT4_WORLD) ? env_dsa_cut4() : DsaCut4Cfg{});
         } else if (env_alloc_v2) {
             allocate_multi_stream_depths_v2(
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,

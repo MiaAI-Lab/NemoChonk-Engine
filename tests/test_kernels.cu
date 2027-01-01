@@ -13,9 +13,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <signal.h>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -17468,6 +17471,907 @@ void test_dsa_split_wire_and_graph(cudaStream_t stream) {
     }
 }
 
+// ============================================================================
+// Suite 73: Long-context decode search cut in four (NC_DECODE_DSA_CUT4, include/nc_dsa_cut4.h)
+//   One GPU plays the four boxes one after the other over shared staging slots. The expectations are written out here
+//   from the rule (quarters of the 32-token tiles, limit, start_pos + t + 1) and from a selection on the host, never
+//   from nc_dsa_cut4.h.
+//   The conversations are at most 262,177 tokens long, for which the suite allocates about 130 MiB; --cut4-1m runs the
+//   same tests with conversations of up to 1,048,576 tokens (about 420 MiB).
+//   The cut needs the wide search: with NC_DECODE_DSA_WIDE=0 the suite checks instead that the setting changes nothing
+//   (cut4-narrow).
+// ============================================================================
+struct Cut4Rig {
+    static constexpr int PAGES_DEFAULT = 1031;              // both prime: page p -> p * m + c (mod PAGES) is a permutation
+    static constexpr int PAGES_1M      = 4099;              // --cut4-1m
+    const int PAGES;
+    const int MAX_LEN;                                      // 263,936 tokens, or 1,049,344 with --cut4-1m
+    static constexpr int TOPK    = 2048;
+    static constexpr int ROWS    = 32;
+    static constexpr int LANES   = 8;
+    static constexpr uint32_t SENTINEL = 0x7F7F7F7Fu;       // 3.4e38: beats every score if it is ever read as one
+    enum Kind { PLAIN, REPEATED, FLAT };                    // different tokens | every page three times | all scores 0
+
+    cudaStream_t stream = nullptr;
+    std::vector<void*> allocs;
+    uint8_t *d_idx = nullptr, *d_q = nullptr;
+    float *d_w = nullptr, *d_sc_ref = nullptr, *d_sc = nullptr;
+    int32_t *d_tk_ref = nullptr, *d_tk[4]{};
+    uint32_t *d_pt_plain[LANES]{}, *d_pt_rep = nullptr;
+    SmqaLaneBatch* d_sb = nullptr;
+    SmqaLaneBatch sb{};
+    Kind kind[LANES]{};
+    std::vector<float> h_w;
+    RdmaDevChannel ch[4]{};
+    RdmaFlag* sat[RDMA_SLOTS]{};
+
+    void* alloc(size_t bytes, int fill = 0) {
+        void* p = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&p, bytes));
+        NC_CUDA_CHECK(cudaMemset(p, fill, bytes));
+        allocs.push_back(p);
+        return p;
+    }
+
+    Cut4Rig(cudaStream_t s, bool one_m)
+        : PAGES(one_m ? PAGES_1M : PAGES_DEFAULT), MAX_LEN(PAGES * KV_PAGE_TOKENS), stream(s) {
+        std::mt19937_64 rng(64064u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::uniform_real_distribution<float> ud(0.25f, 0.75f);
+        auto fp8_bytes = [&](uint8_t* p, size_t n) { // finite FP8 values of 0.25 .. 3.75, both signs
+            for (size_t i = 0; i < n; i += 8) {
+                uint64_t r = rng();
+                for (size_t b = 0; b < 8; ++b, r >>= 8) {
+                    const uint32_t v = static_cast<uint32_t>(r & 0xFFu);
+                    p[i + b] = static_cast<uint8_t>((v & 0x87u) | ((5u + ((v >> 3) & 3u)) << 3));
+                }
+            }
+        };
+        {
+            std::vector<uint8_t> h(static_cast<size_t>(PAGES) * INDEXER_PAGE_BYTES);
+            for (int p = 0; p < PAGES; ++p) {
+                uint8_t* page = h.data() + static_cast<size_t>(p) * INDEXER_PAGE_BYTES;
+                fp8_bytes(page, INDEXER_PAGE_K_BYTES);
+                float* sc = reinterpret_cast<float*>(page + INDEXER_PAGE_K_BYTES);
+                for (int i = 0; i < KV_PAGE_TOKENS; ++i) sc[i] = ud(rng);
+            }
+            d_idx = static_cast<uint8_t*>(alloc(h.size()));
+            NC_CUDA_CHECK(cudaMemcpy(d_idx, h.data(), h.size(), cudaMemcpyHostToDevice));
+        }
+        std::vector<uint8_t> h_q(static_cast<size_t>(ROWS) * 8 * 128);
+        fp8_bytes(h_q.data(), h_q.size());
+        d_q = static_cast<uint8_t*>(alloc(h_q.size()));
+        NC_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+        h_w.resize(static_cast<size_t>(ROWS) * 8);
+        for (auto& v : h_w) v = nd(rng);
+        d_w = static_cast<float*>(alloc(h_w.size() * sizeof(float)));
+
+        std::vector<uint32_t> h_pt(PAGES);
+        for (int l = 0; l < LANES; ++l) {
+            for (int p = 0; p < PAGES; ++p) h_pt[p] = static_cast<uint32_t>((static_cast<int64_t>(p) * (2 * l + 1) + 131 * l) % PAGES);
+            d_pt_plain[l] = static_cast<uint32_t*>(alloc(h_pt.size() * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMemcpy(d_pt_plain[l], h_pt.data(), h_pt.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        d_pt_rep = static_cast<uint32_t*>(alloc(h_pt.size() * sizeof(uint32_t)));
+
+        const size_t rows_floats = static_cast<size_t>(ROWS) * MAX_LEN;
+        d_sc_ref = static_cast<float*>(alloc(rows_floats * sizeof(float)));
+        d_sc     = static_cast<float*>(alloc(rows_floats * sizeof(float)));
+        d_tk_ref = static_cast<int32_t*>(alloc(static_cast<size_t>(ROWS) * TOPK * sizeof(int32_t)));
+        for (int r = 0; r < 4; ++r) d_tk[r] = static_cast<int32_t*>(alloc(static_cast<size_t>(ROWS) * TOPK * sizeof(int32_t)));
+        d_sb = static_cast<SmqaLaneBatch*>(alloc(sizeof(SmqaLaneBatch)));
+
+        uint8_t* src[RDMA_SLOTS][4]{};
+        for (int sl = 0; sl < RDMA_SLOTS; ++sl) {
+            for (int r = 0; r < 4; ++r) src[sl][r] = static_cast<uint8_t*>(alloc(RDMA_SLOT_CAP));
+            sat[sl] = static_cast<RdmaFlag*>(alloc(sizeof(RdmaFlag)));
+        }
+        for (int r = 0; r < 4; ++r) {
+            ch[r].rank = r;
+            ch[r].world = 4;
+            ch[r].num_rails = 2;
+            ch[r].cap = RDMA_SLOT_CAP;
+            ch[r].dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
+            for (int sl = 0; sl < RDMA_SLOTS; ++sl) {
+                for (int p = 0; p < 4; ++p) {
+                    ch[r].src[sl][p]     = src[sl][p];
+                    ch[r].wait[sl][p][0] = sat[sl];
+                    ch[r].wait[sl][p][1] = sat[sl];
+                }
+                ch[r].post[sl] = static_cast<RdmaFlag*>(alloc(sizeof(RdmaFlag)));
+            }
+            ch[r].seq    = static_cast<unsigned long long*>(alloc(sizeof(unsigned long long)));
+            ch[r].ready  = static_cast<unsigned long long*>(alloc(sizeof(unsigned long long)));
+            ch[r].arrive = static_cast<unsigned int*>(alloc(sizeof(unsigned int)));
+            ch[r].depart = static_cast<unsigned int*>(alloc(sizeof(unsigned int)));
+        }
+    }
+    ~Cut4Rig() { for (void* p : allocs) cudaFree(p); }
+
+    // Lengths around both limits used here (32,768 and 100,000), tile counts that are no multiple of four, the longest one.
+    std::vector<int> lens(int num_lanes, int first) const {
+        static const std::vector<int> k_default = {32767, 32768, 32769, 262144, 32800, 99999, 33000, 2050, 100000, 200000, 32766, 262177, 1900};
+        static const std::vector<int> k_1m      = {32767, 32768, 32769, 1048576, 32800, 99999, 33000, 2050, 100000, 500000, 32766, 262177, 1900};
+        const std::vector<int>& k = (PAGES == PAGES_1M) ? k_1m : k_default;
+        std::vector<int> v;
+        for (int l = 0; l < num_lanes; ++l) v.push_back(k[static_cast<size_t>(first + l) % k.size()]);
+        return v;
+    }
+
+    // Lengths are start_pos + rows, the length after the step.
+    void set_batch(const std::vector<int>& len, const std::vector<int>& rows, const std::vector<Kind>& kinds) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        sb = SmqaLaneBatch{};
+        sb.num_lanes = static_cast<int>(len.size());
+        sb.kv_layer_stride_rows = MAX_LEN;
+        std::vector<float> w = h_w;
+        int g = 0, longest = 0;
+        for (int l = 0; l < sb.num_lanes; ++l) {
+            sb.row0[l]       = g;
+            sb.rows[l]       = rows[l];
+            sb.start_pos[l]  = len[l] - rows[l];
+            sb.idx_cache[l]  = d_idx;
+            sb.page_table[l] = (kinds[l] == REPEATED) ? d_pt_rep : d_pt_plain[l];
+            kind[l] = kinds[l];
+            if (kinds[l] == FLAT) std::fill(w.begin() + g * 8, w.begin() + (g + rows[l]) * 8, 0.0f);
+            if (kinds[l] == REPEATED) {
+                std::vector<uint32_t> pt(PAGES);
+                const int third = std::max(1, (len[l] + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS / 3);
+                for (int p = 0; p < PAGES; ++p) pt[p] = static_cast<uint32_t>(p % third);
+                NC_CUDA_CHECK(cudaMemcpy(d_pt_rep, pt.data(), pt.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
+            g += rows[l];
+            sb.max_rows = std::max(sb.max_rows, rows[l]);
+            longest     = std::max(longest, len[l]);
+        }
+        sb.total_rows   = g;
+        sb.score_stride = (longest + 63) & ~63;
+        NC_CUDA_CHECK(cudaMemcpy(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb, sizeof(sb), cudaMemcpyHostToDevice));
+    }
+
+    size_t score_floats() const { return static_cast<size_t>(sb.total_rows) * sb.score_stride; }
+    void poison_scores(float* d) { NC_CUDA_CHECK(cudaMemsetAsync(d, 0x7F, score_floats() * sizeof(float), stream)); }
+
+    void unshared_search(float* scores, int32_t* topk, DsaCut4Part part = DsaCut4Part{}) {
+        launch_dsa_indexer_score_topk_lanes_dev(d_q, d_w, d_sb, sb.num_lanes, sb.max_rows, 0, true, scores, topk, TOPK,
+                                                stream, sb.total_rows, nullptr, 8, nullptr, part.rank,
+                                                part.rank >= 0 ? part.min_l : 0);
+    }
+
+    template <typename T>
+    std::vector<T> to_host(const T* d, size_t n) {
+        std::vector<T> h(n);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        NC_CUDA_CHECK(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return h;
+    }
+    std::vector<int32_t> topk_to_host(const int32_t* d) { return to_host(d, static_cast<size_t>(sb.total_rows) * TOPK); }
+
+    // The next transfer of every box gets the number base + 1; all arrival flags of base + 1 .. base + 4 are there.
+    void set_base(unsigned long long base) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (unsigned long long v = base + 1; v <= base + RDMA_SLOTS; ++v) {
+            RdmaFlag f{};
+            f.seq = v;
+            NC_CUDA_CHECK(cudaMemcpy(sat[v % RDMA_SLOTS], &f, sizeof(f), cudaMemcpyHostToDevice));
+        }
+        for (int r = 0; r < 4; ++r) {
+            NC_CUDA_CHECK(cudaMemcpy(ch[r].seq, &base, sizeof(base), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemset(ch[r].ready, 0, sizeof(unsigned long long)));
+            for (int sl = 0; sl < RDMA_SLOTS; ++sl) NC_CUDA_CHECK(cudaMemset(ch[r].post[sl], 0, sizeof(RdmaFlag)));
+        }
+    }
+
+    // Two passes over the four boxes: the first one fills every box's staging slot, only the second one counts.
+    template <typename Search>
+    void run_four_boxes(unsigned long long base, Search search) {
+        const int slot = static_cast<int>((base + 1) % RDMA_SLOTS);
+        for (int r = 0; r < 4; ++r) NC_CUDA_CHECK(cudaMemsetAsync(ch[0].src[slot][r], 0xAB, RDMA_SLOT_CAP, stream));
+        for (int pass = 0; pass < 2; ++pass) {
+            set_base(base);
+            for (int r = 0; r < 4; ++r) {
+                poison_scores(d_sc);
+                NC_CUDA_CHECK(cudaMemsetAsync(d_tk[r], 0x5A, static_cast<size_t>(sb.total_rows) * TOPK * sizeof(int32_t), stream));
+                search(r);
+            }
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // The rule of the cut, written out.
+    static bool is_cut(int len, int rows, int min_l) { return len >= min_l && len - rows + 1 > TOPK; }
+    static int quarter_beg(int len, int r) { return static_cast<int>(static_cast<int64_t>(r) * ((len + 31) / 32) / 4) * 32; }
+};
+
+// Checks a list against the scores of one row: the best min(2048, end - beg) entries of [beg, end), each once, and -1
+// in every other place. Among entries equal to the last picked score any choice is right.
+int cut4_list_errors(const float* row, int beg, int end, const int32_t* list) {
+    constexpr int K = Cut4Rig::TOPK;
+    const int n = std::max(0, end - beg);
+    float th = -FLT_MAX;
+    if (n > K) {
+        std::vector<float> v(row + beg, row + end);
+        std::nth_element(v.begin(), v.begin() + (K - 1), v.end(), std::greater<float>());
+        th = v[K - 1];
+    }
+    int above = 0;
+    for (int j = beg; j < end; ++j) above += (row[j] > th) ? 1 : 0;
+    int errors = 0, missing = 0, got_above = 0;
+    std::vector<int32_t> seen;
+    seen.reserve(K);
+    for (int i = 0; i < K; ++i) {
+        const int32_t j = list[i];
+        if (j == -1) { ++missing; continue; }
+        if (j < beg || j >= end || row[j] < th) { ++errors; continue; }
+        got_above += (row[j] > th) ? 1 : 0;
+        seen.push_back(j);
+    }
+    std::sort(seen.begin(), seen.end());
+    errors += static_cast<int>(seen.end() - std::unique(seen.begin(), seen.end()));
+    errors += std::abs(missing - (K - std::min(n, K)));
+    errors += std::abs(got_above - above);
+    return errors;
+}
+
+// Entries of `a` that `b` does not have. After cut4_list_errors == 0 for both these can only be exact ties.
+int cut4_set_difference(const int32_t* a, const int32_t* b) {
+    std::vector<int32_t> x(a, a + Cut4Rig::TOPK), y(b, b + Cut4Rig::TOPK), d;
+    std::sort(x.begin(), x.end());
+    std::sort(y.begin(), y.end());
+    std::set_difference(x.begin(), x.end(), y.begin(), y.end(), std::back_inserter(d));
+    return static_cast<int>(d.size());
+}
+
+std::vector<Cut4Rig::Kind> cut4_kinds(int num_lanes, int first) {
+    std::vector<Cut4Rig::Kind> v;
+    for (int l = 0; l < num_lanes; ++l) {
+        const int k = (first + l) % 5;
+        v.push_back(k == 3 ? Cut4Rig::REPEATED : (k == 4 ? Cut4Rig::FLAT : Cut4Rig::PLAIN));
+    }
+    // One page table for repeated pages: keep the first such lane only.
+    bool have = false;
+    for (auto& k : v) {
+        if (k != Cut4Rig::REPEATED) continue;
+        if (have) k = Cut4Rig::PLAIN;
+        have = true;
+    }
+    return v;
+}
+
+std::vector<const char*> cut4_kernel_names(cudaGraph_t graph, std::vector<cudaGraphNode_t>* out_nodes = nullptr) {
+    size_t n = 0;
+    NC_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n));
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (n > 0) NC_CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &n));
+    std::vector<const char*> names;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType t{};
+        NC_CUDA_CHECK(cudaGraphNodeGetType(nd, &t));
+        const char* nm = "";
+        if (t == cudaGraphNodeTypeKernel) {
+            cudaKernelNodeParams p{};
+            NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(nd, &p));
+            NC_CUDA_CHECK(cudaFuncGetName(&nm, p.func));
+        }
+        names.push_back(nm);
+    }
+    if (out_nodes != nullptr) *out_nodes = nodes;
+    return names;
+}
+
+int cut4_count(const std::vector<const char*>& names, const char* part) {
+    int n = 0;
+    for (const char* s : names) n += (std::strstr(s, part) != nullptr) ? 1 : 0;
+    return n;
+}
+
+template <typename Record>
+cudaGraph_t cut4_capture(cudaStream_t stream, Record record) {
+    cudaGraph_t graph = nullptr;
+    NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    record();
+    NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    return graph;
+}
+
+// every box writes exactly its quarter of a cut conversation, all of the others, bit for bit the scores of the
+// unshared kernel.
+void test_cut4_score(Cut4Rig& rig) {
+    int64_t errors = 0, cut_rows = 0, whole_rows = 0;
+    for (int min_l : {32768, 100000}) {
+        for (int NL = 1; NL <= 8; ++NL) {
+            const int first = 3 * NL + (min_l == 32768 ? 0 : 5);
+            const int R = std::min(8, Cut4Rig::ROWS / NL);
+            std::vector<int> rows(NL);
+            for (int l = 0; l < NL; ++l) rows[l] = 1 + (R - 1 + l) % R;
+            rig.set_batch(rig.lens(NL, first), rows, cut4_kinds(NL, NL));
+            rig.poison_scores(rig.d_sc_ref);
+            rig.unshared_search(rig.d_sc_ref, rig.d_tk_ref);
+            const auto ref = rig.to_host(reinterpret_cast<uint32_t*>(rig.d_sc_ref), rig.score_floats());
+            std::vector<int64_t> covered(rig.sb.total_rows, 0);
+            for (int r = 0; r < 4; ++r) {
+                rig.poison_scores(rig.d_sc);
+                DsaCut4Part part;
+                part.rank  = r;
+                part.min_l = min_l;
+                rig.unshared_search(rig.d_sc, rig.d_tk[r], part);
+                const auto got = rig.to_host(reinterpret_cast<uint32_t*>(rig.d_sc), rig.score_floats());
+                for (int l = 0; l < NL; ++l) {
+                    const int len = rig.sb.start_pos[l] + rows[l];
+                    const bool cut = Cut4Rig::is_cut(len, rows[l], min_l);
+                    const int beg = cut ? Cut4Rig::quarter_beg(len, r) : 0;
+                    const int end = cut ? Cut4Rig::quarter_beg(len, r + 1) : len;
+                    for (int t = 0; t < rows[l]; ++t) {
+                        const int g = rig.sb.row0[l] + t, valid = rig.sb.start_pos[l] + t + 1;
+                        const size_t o = static_cast<size_t>(g) * rig.sb.score_stride;
+                        for (int j = 0; j < rig.sb.score_stride; ++j) {
+                            const bool mine = j >= beg && j < end && j < valid;
+                            const uint32_t want = mine ? ref[o + j] : Cut4Rig::SENTINEL;
+                            errors += (got[o + j] != want) ? 1 : 0;
+                            // the reference itself must hold a score there (a row that sees <= 2048 tokens gets none)
+                            errors += (mine && valid > Cut4Rig::TOPK && ref[o + j] == Cut4Rig::SENTINEL) ? 1 : 0;
+                        }
+                        covered[g] += std::max(0, std::min(end, valid) - beg);
+                        if (r == 0) (cut ? cut_rows : whole_rows)++;
+                    }
+                }
+            }
+            for (int l = 0; l < NL; ++l) {
+                const bool cut = Cut4Rig::is_cut(rig.sb.start_pos[l] + rows[l], rows[l], min_l);
+                for (int t = 0; t < rows[l]; ++t) {
+                    errors += (covered[rig.sb.row0[l] + t] != static_cast<int64_t>(cut ? 1 : 4) * (rig.sb.start_pos[l] + t + 1)) ? 1 : 0;
+                }
+            }
+        }
+    }
+    std::printf("  cut4-score: %lld rows cut, %lld rows whole\n", static_cast<long long>(cut_rows), static_cast<long long>(whole_rows));
+    check_pass("cut4-score", errors == 0 && cut_rows > 0 && whole_rows > 0, static_cast<double>(errors), "wrong_scores");
+}
+
+// the list of every box against a selection on the host, then the times of one search without the exchange.
+void test_cut4_pick(Cut4Rig& rig, bool run_bench) {
+    int64_t errors = 0, short_rows = 0, rows_seen = 0;
+    auto check = [&](const std::vector<int>& len, const std::vector<int>& rows, const std::vector<Cut4Rig::Kind>& kinds, int min_l) {
+        rig.set_batch(len, rows, kinds);
+        rig.poison_scores(rig.d_sc_ref);
+        rig.unshared_search(rig.d_sc_ref, rig.d_tk_ref);
+        const auto ref = rig.to_host(rig.d_sc_ref, rig.score_floats());
+        for (int r = 0; r < 4; ++r) {
+            rig.poison_scores(rig.d_sc);
+            NC_CUDA_CHECK(cudaMemsetAsync(rig.d_tk[r], 0x5A, static_cast<size_t>(rig.sb.total_rows) * Cut4Rig::TOPK * sizeof(int32_t), rig.stream));
+            DsaCut4Part part;
+            part.rank  = r;
+            part.min_l = min_l;
+            rig.unshared_search(rig.d_sc, rig.d_tk[r], part);
+            const auto got = rig.topk_to_host(rig.d_tk[r]);
+            for (size_t l = 0; l < len.size(); ++l) {
+                const bool cut = Cut4Rig::is_cut(len[l], rows[l], min_l);
+                for (int t = 0; t < rows[l]; ++t) {
+                    const int g = rig.sb.row0[l] + t, valid = rig.sb.start_pos[l] + t + 1;
+                    const int beg = cut ? Cut4Rig::quarter_beg(len[l], r) : 0;
+                    const int end = cut ? std::min(valid, Cut4Rig::quarter_beg(len[l], r + 1)) : valid;
+                    // Rows of a search of <= 2048 tokens have no scores: their list is every token.
+                    std::vector<float> none;
+                    const float* row = ref.data() + static_cast<size_t>(g) * rig.sb.score_stride;
+                    if (len[l] <= Cut4Rig::TOPK) {
+                        none.assign(static_cast<size_t>(len[l]), 0.0f);
+                        row = none.data();
+                    }
+                    errors += cut4_list_errors(row, beg, end, got.data() + static_cast<size_t>(g) * Cut4Rig::TOPK);
+                    short_rows += (cut && end - beg < Cut4Rig::TOPK) ? 1 : 0;
+                    ++rows_seen;
+                }
+            }
+        }
+    };
+    // Parts of about 2,048 entries: the last box has fewer valid ones for some rows and all of them for others.
+    for (int R = 1; R <= 7; ++R) {
+        for (int len = 8185; len <= 8224; len += 4) {
+            check({len, len + 1, len + 2, len + 3}, {R, R, R, R}, std::vector<Cut4Rig::Kind>(4, Cut4Rig::PLAIN), 8000);
+        }
+    }
+    for (int NL = 1; NL <= 8; ++NL) {
+        for (int c = 0; c < 2; ++c) {
+            const std::vector<int> rows(NL, std::min(c == 0 ? 7 : 1, Cut4Rig::ROWS / NL));
+            check(rig.lens(NL, 2 * NL + 7 * c), rows, cut4_kinds(NL, NL + c), 32768);
+        }
+    }
+    std::printf("  cut4-pick: %lld lists, %lld with fewer than 2048 valid entries\n",
+                static_cast<long long>(rows_seen), static_cast<long long>(short_rows));
+    check_pass("cut4-pick", errors == 0 && short_rows > 0, static_cast<double>(errors), "wrong_entries");
+
+    if (!run_bench) return;
+    std::printf("  cut4-pick times, one search without the exchange (cut: the slowest of the four quarters):\n");
+    std::printf("    %8s %6s %6s %12s %12s\n", "tokens", "lanes", "rows", "uncut_ms", "cut_ms");
+    for (int len : {131072, 262144, 500000}) {
+        if (len > rig.MAX_LEN) {
+            std::printf("    %8d: only with --cut4-1m\n", len);
+            continue;
+        }
+        for (int NL : {1, 2, 4, 8}) {
+            for (int R : {1, 4}) {
+                rig.set_batch(std::vector<int>(NL, len), std::vector<int>(NL, R), std::vector<Cut4Rig::Kind>(NL, Cut4Rig::PLAIN));
+                auto time_ms = [&](DsaCut4Part part) {
+                    constexpr int WARM = 3, N = 20;
+                    for (int i = 0; i < WARM; ++i) rig.unshared_search(rig.d_sc, rig.d_tk[0], part);
+                    NC_CUDA_CHECK(cudaStreamSynchronize(rig.stream));
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < N; ++i) rig.unshared_search(rig.d_sc, rig.d_tk[0], part);
+                    NC_CUDA_CHECK(cudaStreamSynchronize(rig.stream));
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / N;
+                };
+                const double uncut = time_ms(DsaCut4Part{});
+                double cut = 0.0;
+                for (int r = 0; r < 4; ++r) {
+                    DsaCut4Part part;
+                    part.rank = r;
+                    cut = std::max(cut, time_ms(part));
+                }
+                std::printf("    %8d %6d %6d %12.3f %12.3f\n", len, NL, R, uncut, cut);
+            }
+        }
+    }
+}
+
+// Launches the engine's search function for box r.
+void cut4_engine_search(Cut4Rig& rig, const DsaCut4Cfg& cfg, int r, cudaStream_t stream, cudaEvent_t experts_ev = nullptr,
+                        bool long_ctx = true) {
+    launch_dsa_search_cut4_lanes_dev(cfg, rig.ch[r], experts_ev, rig.d_q, rig.d_w, rig.d_sb, rig.sb.num_lanes, rig.sb.max_rows,
+                                     0, long_ctx, rig.d_sc, rig.d_tk[r], Cut4Rig::TOPK, stream, rig.sb.total_rows, 8);
+}
+
+// one prepared step per box, replayed with changed lengths. Every replay sends the same bytes under the next
+// number, also when nothing is cut, and every box ends with the best entries of the whole conversation.
+void test_cut4_exchange(Cut4Rig& rig) {
+    int64_t list_errors = 0, wire_errors = 0, box_differences = 0;
+    int replays = 0, replays_nothing_cut = 0;
+    unsigned long long base = 0;
+    DsaCut4Cfg cfg;
+    cfg.on = true;
+    const int shapes[][2] = {{1, 7}, {2, 7}, {4, 7}, {8, 1}, {8, 4}}; // conversations, rows of each
+    for (const auto& sh : shapes) {
+        const int NL = sh[0], R = sh[1];
+        const std::vector<int> rows(NL, R);
+        rig.set_batch(std::vector<int>(NL, 40000), rows, std::vector<Cut4Rig::Kind>(NL, Cut4Rig::PLAIN));
+        cudaGraphExec_t exec[4]{};
+        for (int r = 0; r < 4; ++r) {
+            cudaGraph_t graph = cut4_capture(rig.stream, [&] { cut4_engine_search(rig, cfg, r, rig.stream); });
+            NC_CUDA_CHECK(cudaGraphInstantiate(&exec[r], graph, nullptr, nullptr, 0));
+            NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        std::vector<std::vector<int>> replay_lens;
+        replay_lens.push_back(std::vector<int>(NL, 150001));             // all cut
+        replay_lens.push_back(std::vector<int>(NL, 20000));              // nothing cut
+        replay_lens.push_back(rig.lens(NL, 0));                          // around the limit, long and short together
+        replay_lens.push_back(rig.lens(NL, 6));
+        replay_lens.push_back(std::vector<int>(NL, 32768));              // just at the limit
+        for (size_t c = 0; c < replay_lens.size(); ++c) {
+            const auto& len = replay_lens[c];
+            rig.set_batch(len, rows, cut4_kinds(NL, static_cast<int>(c)));
+            rig.poison_scores(rig.d_sc_ref);
+            rig.unshared_search(rig.d_sc_ref, rig.d_tk_ref);
+            const auto ref = rig.to_host(rig.d_sc_ref, rig.score_floats());
+            rig.run_four_boxes(base, [&](int r) { NC_CUDA_CHECK(cudaGraphLaunch(exec[r], rig.stream)); });
+
+            const unsigned long long s = base + 1;
+            const int slot = static_cast<int>(s % RDMA_SLOTS);
+            std::vector<int32_t> parts[4]; // what each box sent
+            bool any_cut = false;
+            for (int r = 0; r < 4; ++r) {
+                RdmaFlag f{};
+                unsigned long long seq = 0;
+                unsigned int arrive = 1, depart = 1;
+                NC_CUDA_CHECK(cudaMemcpy(&f, rig.ch[r].post[slot], sizeof(f), cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(&seq, rig.ch[r].seq, sizeof(seq), cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(&arrive, rig.ch[r].arrive, sizeof(arrive), cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(&depart, rig.ch[r].depart, sizeof(depart), cudaMemcpyDeviceToHost));
+                wire_errors += (f.seq != s) + (f.nbytes != static_cast<uint32_t>(NL * R) * 16384u) + (f.op != RDMA_OP_ALLREDUCE) +
+                               (seq != s) + (arrive != 0u) + (depart != 0u);
+                const auto got    = rig.topk_to_host(rig.d_tk[r]);
+                const auto staged = rig.to_host(rig.ch[r].src[slot][r], static_cast<size_t>(NL * R) * 16384u);
+                for (int l = 0; l < NL; ++l) {
+                    const bool cut = Cut4Rig::is_cut(len[l], R, 32768);
+                    any_cut = any_cut || cut;
+                    for (int t = 0; t < R; ++t) {
+                        const int g = rig.sb.row0[l] + t, valid = rig.sb.start_pos[l] + t + 1;
+                        const float* row = ref.data() + static_cast<size_t>(g) * rig.sb.score_stride;
+                        std::vector<float> none;
+                        if (len[l] <= Cut4Rig::TOPK) {
+                            none.assign(static_cast<size_t>(len[l]), 0.0f);
+                            row = none.data();
+                        }
+                        list_errors += cut4_list_errors(row, 0, valid, got.data() + static_cast<size_t>(g) * Cut4Rig::TOPK);
+                        if (!cut) continue;
+                        // What the box sent: its own best entries, and with each index the score of that token.
+                        std::vector<int32_t> s_idx(Cut4Rig::TOPK);
+                        std::vector<float> s_score(Cut4Rig::TOPK);
+                        std::memcpy(s_idx.data(), staged.data() + static_cast<size_t>(g) * 16384u, 8192);
+                        std::memcpy(s_score.data(), staged.data() + static_cast<size_t>(g) * 16384u + 8192, 8192);
+                        const int beg = Cut4Rig::quarter_beg(len[l], r);
+                        const int end = std::min(valid, Cut4Rig::quarter_beg(len[l], r + 1));
+                        list_errors += cut4_list_errors(row, beg, end, s_idx.data());
+                        for (int i = 0; i < Cut4Rig::TOPK; ++i) {
+                            if (s_idx[i] < 0 || s_idx[i] >= valid) continue;
+                            wire_errors += (std::memcmp(&s_score[i], &row[s_idx[i]], sizeof(float)) != 0) ? 1 : 0;
+                        }
+                    }
+                }
+                parts[r].assign(static_cast<size_t>(NL * R) * Cut4Rig::TOPK, -1);
+                for (int g = 0; g < NL * R; ++g) {
+                    std::memcpy(parts[r].data() + static_cast<size_t>(g) * Cut4Rig::TOPK,
+                                staged.data() + static_cast<size_t>(g) * 16384u, 8192);
+                }
+            }
+            // With the same four parts all boxes must get the same list in the same order. The order inside a part changes
+            // from run to run, so this exchanges the parts of above once more, without a new search.
+            rig.set_base(base);
+            for (int r = 0; r < 4; ++r) {
+                NC_CUDA_CHECK(cudaMemcpy(rig.d_tk[r], parts[r].data(), parts[r].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            }
+            std::vector<int32_t> first_box;
+            for (int r = 0; r < 4; ++r) {
+                launch_rdma_dsa_cut4_exchange(rig.ch[r], rig.d_sc_ref, rig.d_sb, rig.d_tk[r], NL * R, Cut4Rig::TOPK, 32768, rig.stream);
+                const auto got = rig.topk_to_host(rig.d_tk[r]);
+                if (r == 0) first_box = got;
+                for (int l = 0; l < NL; ++l) {
+                    if (!Cut4Rig::is_cut(len[l], R, 32768)) continue;
+                    const size_t o = static_cast<size_t>(rig.sb.row0[l]) * Cut4Rig::TOPK;
+                    const size_t n = static_cast<size_t>(R) * Cut4Rig::TOPK;
+                    box_differences += std::memcmp(got.data() + o, first_box.data() + o, n * sizeof(int32_t)) != 0 ? 1 : 0;
+                }
+            }
+            ++replays;
+            replays_nothing_cut += any_cut ? 0 : 1;
+            ++base; // the next replay uses the next number and slot
+        }
+        for (int r = 0; r < 4; ++r) NC_CUDA_CHECK(cudaGraphExecDestroy(exec[r]));
+    }
+    std::printf("  cut4-exchange: %d replays (%d with nothing cut), wrong entries %lld, wrong size/number/score %lld, "
+                "lists that differ between boxes %lld\n", replays, replays_nothing_cut, static_cast<long long>(list_errors),
+                static_cast<long long>(wire_errors), static_cast<long long>(box_differences));
+    check_pass("cut4-exchange", list_errors == 0 && wire_errors == 0 && box_differences == 0 && replays_nothing_cut > 0,
+               static_cast<double>(list_errors + wire_errors + box_differences), "errors");
+}
+
+// the merged list against the unshared search and against the host, for 1..8 conversations with 1..7 rows.
+void test_cut4_merge(Cut4Rig& rig) {
+    int64_t errors = 0, ref_errors = 0, rows_cut = 0, rows_whole = 0, tied = 0, rows_with_ties = 0;
+    unsigned long long base = 100;
+    int first = 0;
+    for (int min_l : {32768, 100000}) {
+        DsaCut4Cfg cfg;
+        cfg.on    = true;
+        cfg.min_l = min_l;
+        for (int NL = 1; NL <= 8; ++NL) {
+            for (int R = 1; R <= 7 && NL * R <= Cut4Rig::ROWS; ++R) {
+                first += NL; // every conversation count meets other lengths
+                const auto len = rig.lens(NL, first);
+                const std::vector<int> rows(NL, R);
+                rig.set_batch(len, rows, cut4_kinds(NL, first + R));
+                rig.poison_scores(rig.d_sc_ref);
+                rig.unshared_search(rig.d_sc_ref, rig.d_tk_ref);
+                const auto ref    = rig.to_host(rig.d_sc_ref, rig.score_floats());
+                const auto tk_ref = rig.topk_to_host(rig.d_tk_ref);
+                rig.run_four_boxes(base++, [&](int r) { cut4_engine_search(rig, cfg, r, rig.stream); });
+                // All boxes read the same four parts (cut4-exchange compares them): one box per case is enough here.
+                const auto got = rig.topk_to_host(rig.d_tk[(NL + R) % 4]);
+                for (int l = 0; l < NL; ++l) {
+                    const bool cut = Cut4Rig::is_cut(len[l], R, min_l);
+                    for (int t = 0; t < R; ++t) {
+                        const int g = rig.sb.row0[l] + t, valid = rig.sb.start_pos[l] + t + 1;
+                        const float* row = ref.data() + static_cast<size_t>(g) * rig.sb.score_stride;
+                        std::vector<float> none;
+                        if (len[l] <= Cut4Rig::TOPK) {
+                            none.assign(static_cast<size_t>(len[l]), 0.0f);
+                            row = none.data();
+                        }
+                        const int32_t* a = got.data() + static_cast<size_t>(g) * Cut4Rig::TOPK;
+                        const int32_t* b = tk_ref.data() + static_cast<size_t>(g) * Cut4Rig::TOPK;
+                        errors     += cut4_list_errors(row, 0, valid, a);
+                        ref_errors += cut4_list_errors(row, 0, valid, b);
+                        const int d = cut4_set_difference(a, b);
+                        tied += d;
+                        rows_with_ties += d > 0 ? 1 : 0;
+                        (cut ? rows_cut : rows_whole)++;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  cut4-merge: %lld rows cut, %lld whole; %lld entries in %lld rows differ from the unshared search, "
+                "all of them exact ties: %s\n", static_cast<long long>(rows_cut), static_cast<long long>(rows_whole),
+                static_cast<long long>(tied), static_cast<long long>(rows_with_ties), (errors + ref_errors) == 0 ? "yes" : "NO");
+    check_pass("cut4-merge", errors == 0 && ref_errors == 0 && rows_cut > 0 && rows_whole > 0,
+               static_cast<double>(errors + ref_errors), "wrong_entries");
+}
+
+// the transfers of one block as the engine records them, main stream and experts' stream in one prepared step.
+void test_cut4_order(Cut4Rig& rig) {
+    enum Shape { TRUNK_SPLIT, TRUNK_NOT_SPLIT, DRAFT_SHORTCUT, DRAFT_FLASH, NO_EVENT };
+    const char* shape_name[] = {"trunk, first reduction split", "trunk, not split", "draft with shortcut norm",
+                                "draft of Flash-422B", "control without the event"};
+    const int L_LOC = 384, E_LOC = 128, AR_ELEMS = 4096;
+    cudaStream_t moe = nullptr;
+    cudaEvent_t ready_ev = nullptr, unpack_ev = nullptr, done_ev = nullptr, mix_ev = nullptr;
+    NC_CUDA_CHECK(cudaStreamCreate(&moe));
+    for (cudaEvent_t* e : {&ready_ev, &unpack_ev, &done_ev, &mix_ev}) NC_CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    auto* lat   = static_cast<__nv_bfloat16*>(rig.alloc(static_cast<size_t>(Cut4Rig::ROWS) * L_LOC * 2));
+    auto* rtr   = static_cast<float*>(rig.alloc(static_cast<size_t>(Cut4Rig::ROWS) * E_LOC * 4));
+    auto* lat_f = static_cast<__nv_bfloat16*>(rig.alloc(static_cast<size_t>(Cut4Rig::ROWS) * L_LOC * 4 * 2));
+    auto* rtr_f = static_cast<float*>(rig.alloc(static_cast<size_t>(Cut4Rig::ROWS) * E_LOC * 4 * 4));
+    auto* mixer = static_cast<__nv_bfloat16*>(rig.alloc(AR_ELEMS * 2));
+    auto* latent_o = static_cast<__nv_bfloat16*>(rig.alloc(AR_ELEMS * 2));
+    const RdmaDevChannel& ch = rig.ch[1];
+    cudaStream_t main_st = rig.stream;
+    DsaCut4Cfg cfg;
+    cfg.on = true;
+
+    int64_t errors = 0;
+    unsigned long long base = 1000;
+    for (Shape shape : {TRUNK_SPLIT, TRUNK_NOT_SPLIT, DRAFT_SHORTCUT, DRAFT_FLASH, NO_EVENT}) {
+        for (int NL : {1, 4, 8}) {
+            const int R = (shape == DRAFT_SHORTCUT || shape == DRAFT_FLASH) ? 1 : 4;
+            rig.set_batch(std::vector<int>(NL, 40000), std::vector<int>(NL, R), std::vector<Cut4Rig::Kind>(NL, Cut4Rig::PLAIN));
+            const int T = rig.sb.total_rows;
+            const bool cut4 = dsa_search_cut4_applies(cfg, ch, true, NL, R, T, 8, Cut4Rig::TOPK);
+            const bool split = (shape == TRUNK_SPLIT);
+            auto experts = [&](cudaEvent_t ev) {
+                launch_rdma_post_moe_proj(ch, lat, rtr, T, L_LOC, E_LOC, main_st);
+                NC_CUDA_CHECK(cudaEventRecord(ready_ev, main_st));
+                NC_CUDA_CHECK(cudaStreamWaitEvent(moe, ready_ev, 0));
+                launch_rdma_wait_unpack_moe_proj(ch, lat_f, rtr_f, T, L_LOC, E_LOC, moe, T >= 9);
+                if (ev != nullptr) NC_CUDA_CHECK(cudaEventRecord(ev, moe));
+                NC_CUDA_CHECK(cudaEventRecord(done_ev, moe));
+            };
+            auto allreduce = [&](__nv_bfloat16* p, cudaStream_t st) { launch_rdma_allreduce_bf16(ch, p, p, AR_ELEMS, st); };
+            int transfers = 0;
+            cudaGraph_t graph = cut4_capture(main_st, [&] {
+                if (shape == DRAFT_FLASH) {
+                    allreduce(mixer, main_st); // stands for the AllGather of mtp_linear
+                    cut4_engine_search(rig, cfg, 1, main_st, nullptr);
+                    allreduce(mixer, main_st);
+                    experts(nullptr);
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_st, done_ev, 0));
+                    transfers = 4;
+                    return;
+                }
+                // unpack_ev plays the engine's dec_unpack_ev_: the unpack of the experts' transfer records it if the
+                // first reduction is split off or the search is cut.
+                cudaEvent_t ev = (shape != NO_EVENT && (split || cut4)) ? unpack_ev : nullptr;
+                experts(ev);
+                cut4_engine_search(rig, cfg, 1, main_st, ev);
+                if (split) {
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_st, unpack_ev, 0));
+                    allreduce(mixer, main_st);
+                    NC_CUDA_CHECK(cudaEventRecord(mix_ev, main_st));
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_st, done_ev, 0));
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(moe, mix_ev, 0));
+                    allreduce(latent_o, moe);
+                    NC_CUDA_CHECK(cudaEventRecord(done_ev, moe));
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_st, done_ev, 0));
+                    transfers = 4;
+                } else {
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(main_st, done_ev, 0));
+                    allreduce(mixer, main_st);
+                    transfers = 3;
+                }
+            });
+
+            // Which node is behind which, over any number of edges.
+            std::vector<cudaGraphNode_t> nodes;
+            const auto names = cut4_kernel_names(graph, &nodes);
+            size_t n_edges = 0;
+            NC_CUDA_CHECK(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &n_edges));
+            std::vector<cudaGraphNode_t> from(n_edges), to(n_edges);
+            std::vector<cudaGraphEdgeData> edge_data(n_edges);
+            if (n_edges > 0) NC_CUDA_CHECK(cudaGraphGetEdges(graph, from.data(), to.data(), edge_data.data(), &n_edges));
+            const int n = static_cast<int>(nodes.size());
+            auto index_of = [&](cudaGraphNode_t nd) { return static_cast<int>(std::find(nodes.begin(), nodes.end(), nd) - nodes.begin()); };
+            std::vector<std::vector<char>> before(n, std::vector<char>(n, 0));
+            for (size_t e = 0; e < n_edges; ++e) before[index_of(from[e])][index_of(to[e])] = 1;
+            for (int k = 0; k < n; ++k)
+                for (int i = 0; i < n; ++i)
+                    if (before[i][k]) for (int j = 0; j < n; ++j) before[i][j] |= before[k][j];
+
+            std::vector<int> wire;
+            int unpack = -1, post = -1, pack = -1, merge = -1;
+            for (int i = 0; i < n; ++i) {
+                if (std::strstr(names[i], "rdma_") == nullptr) continue;
+                wire.push_back(i);
+                if (std::strstr(names[i], "rdma_post_moe_proj")) post = i;
+                if (std::strstr(names[i], "wait_unpack_moe_proj")) unpack = i;
+                if (std::strstr(names[i], "rdma_dsa_cut4_pack_post")) pack = i;
+                if (std::strstr(names[i], "rdma_dsa_cut4_merge")) merge = i;
+            }
+            int unordered = 0;
+            for (size_t a = 0; a < wire.size(); ++a)
+                for (size_t b = a + 1; b < wire.size(); ++b)
+                    unordered += (before[wire[a]][wire[b]] || before[wire[b]][wire[a]]) ? 0 : 1;
+            const bool found = cut4 && post >= 0 && unpack >= 0 && pack >= 0 && merge >= 0;
+
+            if (shape == NO_EVENT) {
+                // The check must be able to fail: without the event the search's exchange and the unpack have no order.
+                errors += (found && unordered > 0 && !before[unpack][pack] && !before[merge][unpack]) ? 0 : 1;
+                NC_CUDA_CHECK(cudaGraphDestroy(graph));
+                continue;
+            }
+            // experts: 2 nodes, search: 3, every AllReduce: 1
+            const int want_nodes = 5 + (transfers - 2);
+            const bool in_order = found && unordered == 0 && static_cast<int>(wire.size()) == want_nodes &&
+                                  (shape == DRAFT_FLASH ? before[merge][post] : before[unpack][pack]);
+            errors += in_order ? 0 : 1;
+            if (!in_order) {
+                std::printf("  cut4-order: %s, %d conversations: %d pairs without an order, %zu transfer nodes (want %d)\n",
+                            shape_name[shape], NL, unordered, wire.size(), want_nodes);
+                NC_CUDA_CHECK(cudaGraphDestroy(graph));
+                continue; // a step without an order can wait forever: do not run it
+            }
+            // Run it: the transfers take the numbers base + 1 .. base + transfers, one after the other.
+            cudaGraphExec_t exec = nullptr;
+            NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            for (int sl = 0; sl < RDMA_SLOTS; ++sl)
+                for (int r = 0; r < 4; ++r) NC_CUDA_CHECK(cudaMemset(ch.src[sl][r], 0, RDMA_SLOT_CAP));
+            rig.set_base(base);
+            NC_CUDA_CHECK(cudaGraphLaunch(exec, main_st));
+            NC_CUDA_CHECK(cudaStreamSynchronize(main_st));
+            unsigned long long seq = 0;
+            NC_CUDA_CHECK(cudaMemcpy(&seq, ch.seq, sizeof(seq), cudaMemcpyDeviceToHost));
+            errors += (seq != base + transfers) ? 1 : 0;
+            const unsigned long long s_search = base + 2; // the second transfer in every shape
+            RdmaFlag f{};
+            NC_CUDA_CHECK(cudaMemcpy(&f, ch.post[s_search % RDMA_SLOTS], sizeof(f), cudaMemcpyDeviceToHost));
+            errors += (f.seq != s_search || f.nbytes != static_cast<uint32_t>(T) * 16384u) ? 1 : 0;
+            base += static_cast<unsigned long long>(transfers);
+            NC_CUDA_CHECK(cudaGraphExecDestroy(exec));
+            NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+    }
+    check_pass("cut4-order", errors == 0, static_cast<double>(errors), "errors");
+    for (cudaEvent_t e : {ready_ev, unpack_ev, done_ev, mix_ev}) cudaEventDestroy(e);
+    cudaStreamDestroy(moe);
+}
+
+// the recorded step with the setting off is the one of the plain search; with it on the exchange is there.
+void test_cut4_setting(Cut4Rig& rig) {
+    int errors = 0;
+    auto names_of = [&](const DsaCut4Cfg* cfg, const RdmaDevChannel& ch, int NL, int R, bool long_ctx) {
+        cudaGraph_t graph = cut4_capture(rig.stream, [&] {
+            if (cfg == nullptr) {
+                launch_dsa_indexer_score_topk_lanes_dev(rig.d_q, rig.d_w, rig.d_sb, NL, R, 0, long_ctx, rig.d_sc, rig.d_tk[0],
+                                                        Cut4Rig::TOPK, rig.stream, NL * R, nullptr, 8);
+            } else {
+                launch_dsa_search_cut4_lanes_dev(*cfg, ch, nullptr, rig.d_q, rig.d_w, rig.d_sb, NL, R, 0, long_ctx, rig.d_sc,
+                                                 rig.d_tk[0], Cut4Rig::TOPK, rig.stream, NL * R, 8);
+            }
+        });
+        std::vector<std::string> v;
+        for (const char* s : cut4_kernel_names(graph)) v.push_back(s);
+        std::sort(v.begin(), v.end());
+        NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        return v;
+    };
+    auto exchange_nodes = [&](const std::vector<std::string>& v) {
+        std::vector<const char*> c;
+        for (const auto& s : v) c.push_back(s.c_str());
+        const int pack = cut4_count(c, "rdma_dsa_cut4_pack_post"), wait = cut4_count(c, "rdma_pipe_wait_all_1warp"),
+                  merge = cut4_count(c, "rdma_dsa_cut4_merge"), any = cut4_count(c, "rdma_");
+        return (pack == 1 && wait == 1 && merge == 1 && any == 3) ? 1 : (any == 0 ? 0 : -1);
+    };
+    const DsaCut4Cfg off = parse_dsa_cut4_env(nullptr, nullptr);
+    const DsaCut4Cfg on  = parse_dsa_cut4_env("1", nullptr);
+    RdmaDevChannel two_boxes = rig.ch[0];
+    two_boxes.world = 2;
+    for (int NL : {1, 2, 4, 8}) {
+        for (int R : {1, 4}) {
+            const auto plain = names_of(nullptr, rig.ch[0], NL, R, true);
+            const auto v_off = names_of(&off, rig.ch[0], NL, R, true);
+            const auto v_on  = names_of(&on, rig.ch[0], NL, R, true);
+            const int e_off = exchange_nodes(v_off), e_on = exchange_nodes(v_on);
+            errors += (v_off == plain && !plain.empty() && e_off == 0) ? 0 : 1;
+            errors += (e_on == 1 && v_on.size() == plain.size() + 3) ? 0 : 1;
+            std::printf("  cut4-setting: %d conversations, %d rows each: off %zu kernels, on %zu kernels\n",
+                        NL, R, v_off.size(), v_on.size());
+        }
+        // No exchange either: a step without a search, and two boxes.
+        errors += (names_of(&on, rig.ch[0], NL, 1, false) == names_of(nullptr, rig.ch[0], NL, 1, false)) ? 0 : 1;
+        errors += (names_of(&on, two_boxes, NL, 1, true) == names_of(nullptr, rig.ch[0], NL, 1, true)) ? 0 : 1;
+    }
+    // More than 8 rows per conversation, more than 32 rows in all: the plain search, no exchange.
+    errors += (names_of(&on, rig.ch[0], 1, 9, true) == names_of(nullptr, rig.ch[0], 1, 9, true)) ? 0 : 1;
+    errors += (names_of(&on, rig.ch[0], 5, 7, true) == names_of(nullptr, rig.ch[0], 5, 7, true)) ? 0 : 1;
+    check_pass("cut4-setting", errors == 0, errors, "errors");
+}
+
+// NC_DECODE_DSA_WIDE=0: the cut needs the wide search, so the step with the setting on is the plain search on every
+// box. The cut applies to no box, the recorded step of box 0 holds no exchange, no box makes a transfer, and every box
+// gets the unshared scores and a right list.
+void test_cut4_narrow(Cut4Rig& rig) {
+    int64_t errors = 0, rows_seen = 0;
+    DsaCut4Cfg cfg;
+    cfg.on = true;
+    unsigned long long base = 2000;
+    for (int NL : {1, 2, 4, 8}) {
+        for (int R : {1, 4}) {
+            const std::vector<int> rows(NL, R);
+            const auto len = rig.lens(NL, NL + R);
+            rig.set_batch(len, rows, cut4_kinds(NL, NL));
+            const int T = rig.sb.total_rows;
+            auto names_of = [&](bool plain) {
+                cudaGraph_t graph = cut4_capture(rig.stream, [&] {
+                    if (plain) {
+                        launch_dsa_indexer_score_topk_lanes_dev(rig.d_q, rig.d_w, rig.d_sb, NL, R, 0, true, rig.d_sc, rig.d_tk[0],
+                                                                Cut4Rig::TOPK, rig.stream, T, nullptr, 8);
+                    } else {
+                        cut4_engine_search(rig, cfg, 0, rig.stream);
+                    }
+                });
+                std::vector<std::string> v;
+                for (const char* s : cut4_kernel_names(graph)) v.push_back(s);
+                std::sort(v.begin(), v.end());
+                NC_CUDA_CHECK(cudaGraphDestroy(graph));
+                return v;
+            };
+            const auto plain = names_of(true);
+            errors += (names_of(false) == plain && !plain.empty()) ? 0 : 1;
+            for (int r = 0; r < 4; ++r) {
+                errors += dsa_search_cut4_applies(cfg, rig.ch[r], true, NL, R, T, 8, Cut4Rig::TOPK) ? 1 : 0;
+            }
+
+            rig.poison_scores(rig.d_sc_ref);
+            rig.unshared_search(rig.d_sc_ref, rig.d_tk_ref);
+            const auto ref_bits = rig.to_host(reinterpret_cast<uint32_t*>(rig.d_sc_ref), rig.score_floats());
+            const auto ref      = rig.to_host(rig.d_sc_ref, rig.score_floats());
+            rig.set_base(base);
+            for (int r = 0; r < 4; ++r) {
+                rig.poison_scores(rig.d_sc);
+                NC_CUDA_CHECK(cudaMemsetAsync(rig.d_tk[r], 0x5A, static_cast<size_t>(T) * Cut4Rig::TOPK * sizeof(int32_t), rig.stream));
+                cut4_engine_search(rig, cfg, r, rig.stream);
+                const auto got_bits = rig.to_host(reinterpret_cast<uint32_t*>(rig.d_sc), rig.score_floats());
+                errors += (got_bits != ref_bits) ? 1 : 0;
+                const auto got = rig.topk_to_host(rig.d_tk[r]);
+                for (int l = 0; l < NL; ++l) {
+                    for (int t = 0; t < R; ++t) {
+                        const int g = rig.sb.row0[l] + t, valid = rig.sb.start_pos[l] + t + 1;
+                        const float* row = ref.data() + static_cast<size_t>(g) * rig.sb.score_stride;
+                        std::vector<float> none;
+                        if (len[l] <= Cut4Rig::TOPK) {
+                            none.assign(static_cast<size_t>(len[l]), 0.0f);
+                            row = none.data();
+                        }
+                        errors += cut4_list_errors(row, 0, valid, got.data() + static_cast<size_t>(g) * Cut4Rig::TOPK);
+                        ++rows_seen;
+                    }
+                }
+                unsigned long long seq = 0;
+                NC_CUDA_CHECK(cudaMemcpy(&seq, rig.ch[r].seq, sizeof(seq), cudaMemcpyDeviceToHost));
+                errors += (seq != base) ? 1 : 0; // no transfer was made
+            }
+            ++base;
+        }
+    }
+    std::printf("  cut4-narrow: NC_DECODE_DSA_WIDE=0, %lld lists of four boxes with the setting on: the plain search\n",
+                static_cast<long long>(rows_seen));
+    check_pass("cut4-narrow", errors == 0 && rows_seen > 0, static_cast<double>(errors), "errors");
+}
+
+void test_dsa_search_cut4(cudaStream_t stream, bool run_bench, bool one_m) {
+    std::printf("\n--- Suite 73: Long-context decode search cut in four (NC_DECODE_DSA_CUT4) ---\n");
+    Cut4Rig rig(stream, one_m);
+    std::printf("  conversations of up to %d tokens%s\n", one_m ? 1048576 : 262177, one_m ? "" : " (--cut4-1m: up to 1,048,576)");
+    if (!decode_dsa_wide_enabled()) {
+        test_cut4_narrow(rig);
+        return;
+    }
+    test_cut4_score(rig);
+    test_cut4_pick(rig, run_bench);
+    test_cut4_exchange(rig);
+    test_cut4_merge(rig);
+    test_cut4_order(rig);
+    test_cut4_setting(rig);
+}
+
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -17480,6 +18384,8 @@ int main(int argc, char** argv) {
     bool only_66 = false;
     bool only_67 = false;
     bool only_68 = false;
+    bool only_73 = false;
+    bool cut4_1m = false;
     bool only_dsa_split = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
@@ -17495,6 +18401,8 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-66") only_66 = true;
         if (std::string(argv[i]) == "--only-67") only_67 = true;
         if (std::string(argv[i]) == "--only-68") only_68 = true;
+        if (std::string(argv[i]) == "--only-73") only_73 = true;
+        if (std::string(argv[i]) == "--cut4-1m") cut4_1m = true;
         if (std::string(argv[i]) == "--only-dsa-split") only_dsa_split = true;
         if (std::string(argv[i]) == "--bench") run_bench = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
@@ -17549,6 +18457,13 @@ int main(int argc, char** argv) {
     if (only_dsa_split) {
         test_dsa_split_owner_parity(stream, run_bench);
         test_dsa_split_wire_and_graph(stream);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (only_73) {
+        test_dsa_search_cut4(stream, run_bench, cut4_1m);
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -17639,6 +18554,7 @@ int main(int argc, char** argv) {
     test_fitq2_round31_p1_owner_shared_w2(stream);
     test_fitq2_round32_5cpq(stream);
     test_fitq2_wave2_ragged_ldsm_and_d2(stream);
+    test_dsa_search_cut4(stream, run_bench, cut4_1m);
     }
 
     test_round1_nano_opts(stream, run_bench);

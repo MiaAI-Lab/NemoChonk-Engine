@@ -7,6 +7,7 @@
 
 #include "nc_types.h"
 #include "nc_dsa_split.h"
+#include "nc_dsa_cut4.h"
 
 namespace nc {
 
@@ -1141,7 +1142,38 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     const DsaSharedPlan* d_shared_plan = nullptr,
     int dsa_n_heads = 4,
     DsaLaneSplitPlan* d_lane_split = nullptr,
-    int lane_split_rank = -1);
+    int lane_split_rank = -1,
+    int cut4_min_l = 0); // > 0, without a plan: lane_split_rank does its quarter of the search (nc_dsa_cut4.h)
+
+struct RdmaDevChannel;
+
+// NC_DECODE_DSA_WIDE of this process (default on).
+bool decode_dsa_wide_enabled();
+
+// True if the step's search is cut in four and its exchange (launch_rdma_dsa_cut4_exchange) is recorded. Settings and
+// shape of the step only, never a length, so all ranks record the same step.
+bool dsa_search_cut4_applies(
+    const DsaCut4Cfg& cfg, const RdmaDevChannel& ch,
+    bool long_ctx, int num_lanes, int max_rows, int total_rows, int dsa_n_heads, int topk);
+
+// The search of a decode step: launch_dsa_indexer_score_topk_lanes_dev, cut in four with the exchange behind it if
+// dsa_search_cut4_applies, else exactly that one call. `experts_unpacked_ev`: recorded by the unpack of the experts'
+// transfer that is still open on another stream, nullptr if there is none.
+void launch_dsa_search_cut4_lanes_dev(
+    const DsaCut4Cfg& cfg,
+    const RdmaDevChannel& ch,
+    cudaEvent_t experts_unpacked_ev,
+    const uint8_t* q_fp8,
+    const float* weights,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    bool long_ctx,
+    float* score_scratch,
+    int32_t* topk_indices,
+    int topk,
+    cudaStream_t stream,
+    int total_rows,
+    int dsa_n_heads);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,
