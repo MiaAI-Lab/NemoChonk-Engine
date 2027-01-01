@@ -335,7 +335,8 @@ private:
         int num_lanes,
         int total_rows,
         __nv_bfloat16* out,
-        bool defer_allreduce = false);
+        bool defer_allreduce = false,
+        bool allow_short_splitk = false);
 
     void run_routed_moe_pre_ar(
         const MoeLayerWeights& moe,
