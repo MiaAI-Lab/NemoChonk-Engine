@@ -1,10 +1,12 @@
 # NemoChonk-Nano-95B-A7B-Preview Custom CUDA 13 Engine
 # Targets both NVIDIA RTX PRO 6000 Blackwell (sm_120a) and DGX Spark GB10 (sm_121a).
+# TARGET=h100 builds for Hopper H100/H200 (sm_90a) instead.
 #
 # Usage:
 #   make -j8                    # Build fatbin for BOTH sm_120a and sm_121a
 #   make -j8 TARGET=spark       # Build for DGX Spark (sm_121a) only
 #   make -j8 TARGET=pro6000     # Build for RTX PRO 6000 (sm_120a) only
+#   make -j8 TARGET=h100        # Build for H100/H200 (sm_90a) only; no Track B prefill there
 #   make test                   # Run host tests, then GPU numerical parity + microbench suite
 #   make test-host              # Build/run C++ host tests + Python PCA-builder synth test (no CUDA/GPU; Python+numpy)
 
@@ -20,6 +22,8 @@ ifeq ($(TARGET),spark)
   GENCODE := -gencode arch=compute_121a,code=sm_121a
 else ifeq ($(TARGET),pro6000)
   GENCODE := -gencode arch=compute_120a,code=sm_120a
+else ifeq ($(TARGET),h100)
+  GENCODE := -gencode arch=compute_90a,code=sm_90a
 else
   GENCODE := -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_121a,code=sm_121a
 endif
@@ -66,7 +70,7 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(BUILD_DIR)/test_fp4_decode
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)

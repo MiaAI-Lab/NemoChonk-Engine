@@ -13,7 +13,7 @@ case "$(uname -m)" in
   aarch64|arm64) _def_target=spark ;;
   *) _def_target=pro6000 ;;
 esac
-TARGET="${TARGET:-${_def_target}}"            # both | spark | pro6000
+TARGET="${TARGET:-${_def_target}}"            # both | spark | pro6000 | h100
 CUDA_VERSION="${CUDA_VERSION:-13.3.1}"
 IMAGE="${IMAGE:-nemochonk-nano:${TARGET}}"
 CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-nano}"

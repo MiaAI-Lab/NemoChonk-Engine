@@ -1195,6 +1195,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     } else {
         dense_prefill_mx8_mask_ = 0;
     }
+    if (dense_prefill_mx8_mask_ != 0 && !qmma_hw_supported()) {
+        // cuBLASLt VEC32_UE8M0 scaling needs compute capability 10.0+ as well
+        std::printf("[prefill] NC_DENSE_PREFILL_MX8=%d refused: this GPU has no block-scaled FP8; strict Track A stays on.\n",
+                    dense_prefill_mx8_mask_);
+        dense_prefill_mx8_mask_ = 0;
+    }
     if (const char* e = std::getenv("NC_DENSE_PREFILL_FUSE")) {
         dense_prefill_fuse_mask_ = std::atoi(e) & 15;
     } else {
@@ -1203,6 +1209,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     int moe_qmma_flag = 0;
     if (const char* e = std::getenv("NC_MOE_PREFILL_QMMA")) {
         moe_qmma_flag = (std::atoi(e) != 0) ? 1 : 0;
+    }
+    if (moe_qmma_flag != 0 && !qmma_hw_supported()) {
+        std::printf("[prefill] NC_MOE_PREFILL_QMMA refused: this GPU has no block-scaled MMA; strict Track A stays on.\n");
+        moe_qmma_flag = 0;
     }
     set_moe_prefill_qmma_default(moe_qmma_flag != 0);
     // Track A on GB10 (24 MiB L2): NEVER pin persisting L2 (starves BF16 cuBLAS GEMMs!).

@@ -22,7 +22,7 @@ DRY_RUN=1 ./docker/start.sh  # print the docker commands only
 | arg | default | values |
 |---|---|---|
 | `CUDA_VERSION` | `13.3.1` | `nvidia/cuda:<v>-{devel,runtime}-ubuntu24.04` (13.3.1 published for amd64 + arm64) |
-| `TARGET` | `both` (start.sh: `spark` on aarch64, `pro6000` on x86_64) | `spark` (GB10, sm_121a), `pro6000` (sm_120a), `both` |
+| `TARGET` | `both` (start.sh: `spark` on aarch64, `pro6000` on x86_64) | `spark` (GB10, sm_121a), `pro6000` (sm_120a), `both`, `h100` (H100/H200, sm_90a) |
 
 Manual build from repo root: `docker build -f docker/Dockerfile --build-arg TARGET=spark -t nemochonk-nano:spark .`
 

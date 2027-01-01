@@ -8,7 +8,7 @@ ARG CUDA_VERSION=13.3.1
 # hadolint global ignore=DL3008
 
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
-# both | spark (sm_121a, DGX Spark GB10) | pro6000 (sm_120a, RTX PRO 6000)
+# both | spark (sm_121a, DGX Spark GB10) | pro6000 (sm_120a, RTX PRO 6000) | h100 (sm_90a, H100/H200)
 ARG TARGET=both
 ARG MAKE_JOBS=8
 RUN apt-get update \
