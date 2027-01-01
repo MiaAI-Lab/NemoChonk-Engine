@@ -582,6 +582,7 @@ private:
     void nvme_worker_store(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
     void nvme_mark_prompt(int slot_idx, const std::vector<int>& prompt_ids, int cache_before_suffix,
                           const std::vector<ImageSpanKey>& img_spans, bool reply = false);
+    void nvme_note_prefix(int target_idx);
 
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 

@@ -14021,6 +14021,15 @@ void NemoChonkEngine::nvme_mark_prompt(int slot_idx, const std::vector<int>& pro
     }
 }
 
+// A saved prefix was published: tells the idle store what it holds, for build_prefix_evict_candidates.
+void NemoChonkEngine::nvme_note_prefix(int target_idx) {
+    if (!nvme_idle_) return;
+    const auto& e = global_prefixes_[static_cast<size_t>(target_idx)];
+    nvme_prefix::Snapshot text{e.tokens, {}, e.pages.size(), e.mtp_valid};
+    if (e.len > 0 && nvme_convert_spans(e.image_spans, static_cast<uint64_t>(e.len), text.image_spans))
+        nvme_idle_->holds(target_idx, std::move(text));
+}
+
 void NemoChonkEngine::clear_global_prefix_entry(PrefixCheckpoint& e) {
     if (nvme_idle_) nvme_idle_->dropped(static_cast<int>(&e - global_prefixes_.data()));
     if (paged_kv_enabled_) {
@@ -14058,10 +14067,7 @@ std::vector<nc::PrefixEvictCandidate> NemoChonkEngine::build_prefix_evict_candid
         cands[static_cast<size_t>(i)] = nc::PrefixEvictCandidate{
             e.len, e.lru_seq, global_prefix_reclaimable_pages(e),
             pinned || (i == protected_idx)};
-        std::vector<nvme_prefix::ImageSpan> spans;
-        if (nvme_idle_ && e.len > 0 && nvme_convert_spans(e.image_spans, static_cast<uint64_t>(e.len), spans))
-            cands[static_cast<size_t>(i)].stored =
-                nvme_cache_->stored_in(e.tokens, spans, e.mtp_valid, /*or_longer=*/true).found;
+        if (nvme_idle_) cands[static_cast<size_t>(i)].stored = nvme_idle_->on_ssd(i);
     }
     return cands;
 }
@@ -14294,6 +14300,7 @@ void NemoChonkEngine::publish_global_prefix(
         tp_.send_cmd(hdr);
     }
     dst.lru_seq = lru_seq;
+    nvme_note_prefix(target);
     pin_prefix_for_slot(slot_idx, target);
     if (allow_nvme) nvme_save_global_prefix(slot_idx, target, d_last_hidden, stream);
 }

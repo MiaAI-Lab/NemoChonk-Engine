@@ -989,6 +989,64 @@ void test_answer_missing() {
     }
 }
 
+// What the choice of a saved prefix to drop reads for each of them, without its tokens, is what stored_in answers.
+void test_stored_state_of_entries() {
+    Lane l;
+    const auto s = text(100000, 1);
+    const auto part = [&](size_t n) { return std::vector<int32_t>(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(n)); };
+    const std::vector<std::vector<int32_t>> held = {
+        s,                    // 0: stored below
+        part(100000 - 32767), // 1: an earlier turn, and the file has fewer than NC_NVME_PREFIX_MIN_DELTA tokens more
+        part(100000 - 32768), // 2: an earlier turn, and the file has that many more
+        grown(s, 32767, 2),   // 3: over the file, which lacks fewer than that
+        grown(s, 32768, 2),   // 4: over the file, which lacks that many
+        text(100000, 3),      // 5: not stored
+    };
+    const std::vector<bool> stored = {true, true, false, true, false, false};
+    // The state of every saved prefix equals the answer of stored_in, and `stored` while the file exists.
+    const auto same = [&](bool file) {
+        for (size_t i = 0; i < held.size(); ++i) {
+            const bool on_ssd = l.store->on_ssd(static_cast<int>(i));
+            if (on_ssd != l.cache[0]->stored_in(held[i], {}, true, /*or_longer=*/true).found) return false;
+            if (on_ssd != (file && stored[i])) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < held.size(); ++i) l.store->holds(static_cast<int>(i), snap(held[i]));
+    CHECK(same(false) && !l.store->on_ssd(6));       // Nothing is stored yet, and place 6 holds nothing.
+    l.ask(0, s, T0); l.settle(T0 + seconds(60));
+    CHECK(l.has(s) && same(true));
+    // Loaded from the file.
+    l.store->use(4, grown(s, 10, 4), {});
+    l.store->loaded(4, 7, snap(s), l.cache[0]->longest_prefix(snap(grown(s, 10, 4))));
+    l.store->finished(4, T0 + seconds(60));
+    CHECK(l.store->on_ssd(7) && l.cache[0]->stored_in(s, {}, true, true).found);
+    // Published when the file exists already.
+    l.store->holds(8, snap(held[1])); l.store->holds(9, snap(held[2]));
+    CHECK(l.store->on_ssd(8) && !l.store->on_ssd(9));
+    // The file is deleted afterwards.
+    l.store->unreadable(l.cache[0]->describe(snap(s)), " 2");
+    CHECK(!l.has(s) && same(false) && !l.store->on_ssd(7) && !l.store->on_ssd(8));
+    l.settle(T0 + seconds(200));                    // Still in memory, so it is stored again.
+    CHECK(l.has(s) && same(true) && l.store->on_ssd(7) && l.store->on_ssd(8));
+    // Dropped from memory.
+    l.store->dropped(1); l.store->dropped(7);
+    CHECK(!l.store->on_ssd(1) && !l.store->on_ssd(7) && l.store->on_ssd(0) && l.store->on_ssd(3));
+    // Files are deleted to make room, also when a rank says no to that.
+    for (int fail_rank : {-1, 2}) {
+        Lane room(2);
+        const auto a = text(40000, 4), b = text(40000, 5), c = text(40000, 6), d = text(40000, 7);
+        int place = 0;
+        for (const auto& t : {a, b, c, d}) room.store->holds(place++, snap(t));
+        room.ask(0, a, T0); room.ask(1, b, T0, 1); room.ask(2, c, T0, 2); room.settle(T0 + seconds(60));
+        CHECK(room.store->on_ssd(1) && room.store->on_ssd(2) && !room.store->on_ssd(0) && !room.store->on_ssd(3));
+        room.fail_rank = fail_rank; room.fail_op = RankOp::Drop;
+        room.ask(3, d, T0 + seconds(100), 3); room.settle(T0 + seconds(160));
+        CHECK(!room.store->on_ssd(1) && room.store->on_ssd(3));
+        CHECK(room.store->on_ssd(2) == room.cache[0]->stored_in(c, {}, true, true).found);
+    }
+}
+
 void test_room() {
     const auto a = text(40000, 1), b = text(40000, 2), c = text(40000, 3), d = text(40000, 4);
     const auto store = [](Lane& l, int place, const std::vector<int32_t>& t, int at) {
@@ -1097,6 +1155,7 @@ int main() {
     test_rank_result();
     test_command_not_sent();
     test_answer_missing();
+    test_stored_state_of_entries();
     test_room();
     test_without_direct_io();
     test_equal_stores();

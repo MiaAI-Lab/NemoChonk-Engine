@@ -154,6 +154,7 @@ public:
     }
     // The slot's conversation was loaded from `file` to `place`.
     void loaded(int slot, int place, Snapshot text, const LookupResult& file) {
+        holds(place, text);
         Mark& m = marks_[place] = Mark{};
         m.text = std::move(text); m.file = file; m.in = file.metadata; m.stored = true; m.users.insert(slot);
         origins_[slot].add(file, {});
@@ -181,8 +182,22 @@ public:
         for (auto& [place, mark] : marks_)
             if (mark.users.erase(slot) && mark.users.empty()) mark.last_used = now;
     }
+    // The saved prefix at `place` holds `text` now, whether it is marked or not. Needed only for on_ssd.
+    void holds(int place, Snapshot text) {
+        Held& h = held_[place];
+        h.text = std::move(text);
+        h.on_ssd = in_a_file(h.text);
+    }
+    // For the choice of a saved prefix to drop, which asks for each of them: whether the one at `place` is on the SSD, as
+    // stored_in with or_longer answers it. That answer is worked out when the saved prefix or the files change, so
+    // nothing is compared here.
+    bool on_ssd(int place) const {
+        const auto it = held_.find(place);
+        return it != held_.end() && it->second.on_ssd;
+    }
     // The saved prefix at `place` is about to be dropped. Its pages are free for others when this returns.
     void dropped(int place) {
+        held_.erase(place);
         if (place == storing_) abort();
         const auto it = marks_.find(place);
         if (it == marks_.end()) return;
@@ -285,15 +300,33 @@ private:
     Clock::time_point due(const Mark& m) const {
         return std::max(m.last_used + std::chrono::seconds(cfg_.idle_s), m.not_before);
     }
-    bool run(const RankCommand& c) { no_.clear(); return all_ranks_(c, no_); }
+    struct Held {
+        Snapshot text;
+        bool on_ssd = false;
+    };
+    bool in_a_file(const Snapshot& text) const {
+        return cache_.stored_in(text.tokens, text.image_spans, text.mtp_valid, /*or_longer=*/true).found;
+    }
+    // `more` when commands that change the files follow at once: the last of them works out the states.
+    bool run(const RankCommand& c, bool more = false) {
+        no_.clear();
+        const bool ok = all_ranks_(c, no_);
+        // A file was stored or deleted, on this rank also when another rank said no. Not by KeepOnly: its list is
+        // that of this rank's files.
+        if (!more && (c.op == RankOp::Publish || c.op == RankOp::Drop)) held_changed();
+        return ok;
+    }
+    void held_changed() {
+        for (auto& [place, h] : held_) h.on_ssd = in_a_file(h.text);
+    }
     // Why the last command failed, for a line of the log: on which ranks, or that it was not sent or not answered.
     std::string why(const char* on_rank) const {
         return no_.empty() ? "the command did not reach every rank" : on_rank + no_;
     }
-    bool run(RankOp op, const Metadata& key) {
+    bool run(RankOp op, const Metadata& key, bool more = false) {
         RankCommand c;
         c.op = op; c.key = key;
-        return run(c);
+        return run(c, more);
     }
     void begin(Clock::time_point now) {
         // Of those that are due at the same time the state after an answer comes last: it then counts as stored in the
@@ -339,10 +372,14 @@ private:
         if (older.found && older.metadata.num_tokens < key_.num_tokens && !needed(older, place, m.text))
             run(RankOp::Drop, older.metadata);
         drop_earlier(place);
+        bool deleted = false;
         for (;;) {
             const LookupResult oldest = cache_.over_limit(key_);
-            if (!oldest.found || !run(RankOp::Drop, oldest.metadata)) break;
+            if (!oldest.found) break;
+            deleted = true;
+            if (!run(RankOp::Drop, oldest.metadata, /*more=*/true)) break;
         }
+        if (deleted) held_changed();
     }
     // The conversation at `place` is stored now. The earlier states that it replaced may have files of their own that
     // it did not take over, such as the file of a prompt beside that of its answer: those go as its older file does.
@@ -376,6 +413,7 @@ private:
     std::function<void(const std::string&)> log_;
     std::map<int, Mark> marks_; // By the index of the saved prefix.
     std::map<int, Origin> origins_; // By slot.
+    std::map<int, Held> held_;  // By the index of the saved prefix, marked or not.
     int storing_ = -1;          // The one that is being stored.
     Metadata key_;
     uint64_t written_ = 0;
