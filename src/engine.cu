@@ -13156,16 +13156,21 @@ bool NemoChonkEngine::nvme_broadcast_send(
 
 bool NemoChonkEngine::nvme_collect_acks(
     const TpCmdHeader& hdr, const nvme_prefix::Metadata& key,
-    const std::vector<int>& sent, std::string* no)
+    const std::vector<int>& sent, std::string* no, bool* answered)
 {
     // Drain every ACK for every fully transmitted command before returning.
     // A transport failure on the current socket means that worker cannot ACK;
     // later workers never received the operation and must not be waited on.
     bool all_ok = true;
+    if (answered) *answered = true;
     for (int rank : sent) {
         std::array<uint8_t, sizeof(NvmeAckWire)> raw{};
         NvmeAckWire ack{};
         const bool received = tp_.recv_from_worker(rank, raw.data(), raw.size());
+        if (!received && answered) { // Reported apart from the ranks that said no.
+            *answered = all_ok = false;
+            continue;
+        }
         if (received) std::memcpy(&ack, raw.data(), sizeof(ack));
         if (!received || !nvme_ack_compatible(ack, hdr, rank, key) || ack.status != 0) {
             all_ok = false;
@@ -13546,14 +13551,19 @@ bool NemoChonkEngine::nvme_load_prefix(
     hdr.b = target;
     // All ranks read at the same time. The others are waited for also when this rank fails.
     std::vector<int> sent;
-    std::string no;
+    std::string others;
+    bool answered = true;
     const bool all_sent = serialized && nvme_broadcast_send(hdr, writer.data(), sent);
     const bool local_ok = all_sent && nvme_load_file(slot_idx, target, hit);
-    if (!local_ok) no = " 0";
-    const bool acks_ok = nvme_collect_acks(hdr, m, sent, &no);
+    const bool acks_ok = nvme_collect_acks(hdr, m, sent, &others, &answered);
     if (!all_sent || !local_ok || !acks_ok) {
         nvme_rollback_load(slot_idx, target);
-        if (nvme_idle_) nvme_idle_->unreadable(m, no);
+        // Only a rank that failed makes the file a bad one, not a command that was not built or not sent, and not
+        // an answer that did not arrive.
+        std::string no;
+        if (nvme_idle_ &&
+            nvme_prefix::rank_result(all_sent, local_ok, others, answered, no) == nvme_prefix::RankResult::Failed)
+            nvme_idle_->unreadable(m, no);
         target_idx = -1;
         return false;
     }
@@ -13905,7 +13915,7 @@ bool NemoChonkEngine::nvme_store_on_all_ranks(const nvme_prefix::RankCommand& cm
             !nvme_write_store_payload(*src, *cmd.text, cmd.key, src->last_hidden, main_stream_,
                                       nvme_storing_.canonical_hidden, payload)) {
             no = " 0";
-            return false; // Nothing was sent.
+            return false; // Rank 0 refuses, and nothing was sent.
         }
         nvme_storing_.meta = cmd.key;
         nvme_storing_.target = cmd.place;
@@ -13917,11 +13927,13 @@ bool NemoChonkEngine::nvme_store_on_all_ranks(const nvme_prefix::RankCommand& cm
         payload = writer.data();
     }
     std::vector<int> sent;
+    std::string others;
+    bool answered = true;
     const bool all_sent = nvme_broadcast_send(hdr, payload, sent);
+    // Also when the command did not reach every rank: the ranks that got it stay equal, and the idle store can cancel.
     const bool local_ok = nvme_store_on_rank(cmd);
-    if (!local_ok) no = " 0";
-    const bool acks_ok = nvme_collect_acks(hdr, cmd.key, sent, &no);
-    return all_sent && local_ok && acks_ok;
+    nvme_collect_acks(hdr, cmd.key, sent, &others, &answered);
+    return nvme_prefix::rank_result(all_sent, local_ok, others, answered, no) == nvme_prefix::RankResult::Done;
 }
 
 bool NemoChonkEngine::nvme_store_on_rank(const nvme_prefix::RankCommand& cmd) {

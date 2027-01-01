@@ -51,7 +51,24 @@ inline bool worker_takes_pages(bool payload_read, bool identity_matches, bool me
     of_entry = std::move(sent);
     return true;
 }
-// Runs a command on all ranks and collects all answers. True only when every rank said yes; else `no` names the others.
+// How a command for all ranks ended.
+enum class RankResult { Done, NotSent, Failed };
+// Sorts it from whether the command was built and sent to every rank, whether rank 0 did its own part, which of the
+// other ranks said no (`others`, each as " <rank>"), and whether every rank that got the command answered. A command
+// that was not sent says nothing about the file, whatever the ranks that got it did: `no` then names no rank. Else
+// `no` names every rank that failed. A missing answer is the network again, not a bad file: when nothing else failed
+// it counts as not sent.
+inline RankResult rank_result(bool sent, bool own_ok, const std::string& others, bool answered, std::string& no) {
+    no.clear();
+    if (!sent) return RankResult::NotSent;
+    if (!own_ok) no = " 0";
+    no += others;
+    if (!no.empty()) return RankResult::Failed;
+    return answered ? RankResult::Done : RankResult::NotSent;
+}
+// Runs a command on all ranks and collects all answers. True only when every rank said yes; else `no` names the ranks
+// that failed, as rank_result gives them: nothing when the command was not sent or an answer is missing, and rank 0
+// alone when it refused before anything was sent.
 using AllRanks = std::function<bool(const RankCommand& command, std::string& no)>;
 
 using Clock = std::chrono::steady_clock;
@@ -99,7 +116,7 @@ public:
         RankCommand c;
         c.op = RankOp::KeepOnly; c.keys = cache_.keys();
         if (!run(c)) {
-            log_("the store is switched off on all ranks, because it cannot be used on rank" + no_);
+            log_("the store is switched off on all ranks, because " + why("it cannot be used on rank"));
             return false;
         }
         for (const Metadata& key : c.keys) usable(key);
@@ -111,7 +128,10 @@ public:
         unreadable(key, no_);
         return false;
     }
+    // `no` names the ranks that do not have the file or could not load it. Without a rank nothing is deleted: the
+    // command was not sent then, or an answer is missing (rank_result), and the file is as good as before.
     void unreadable(const Metadata& key, const std::string& no) {
+        if (no.empty()) return;
         log_("the file of " + std::to_string(key.num_tokens) + " tokens is deleted on all ranks, because it is missing or "
              "could not be loaded on rank" + no);
         run(RankOp::Drop, key);
@@ -266,6 +286,10 @@ private:
         return std::max(m.last_used + std::chrono::seconds(cfg_.idle_s), m.not_before);
     }
     bool run(const RankCommand& c) { no_.clear(); return all_ranks_(c, no_); }
+    // Why the last command failed, for a line of the log: on which ranks, or that it was not sent or not answered.
+    std::string why(const char* on_rank) const {
+        return no_.empty() ? "the command did not reach every rank" : on_rank + no_;
+    }
     bool run(RankOp op, const Metadata& key) {
         RankCommand c;
         c.op = op; c.key = key;
@@ -300,7 +324,7 @@ private:
     }
     void fail(Clock::time_point now) {
         log_("a conversation of " + std::to_string(key_.num_tokens) + " tokens (" +
-             std::to_string(key_.payload_bytes / 1000000) + " MB) is not stored, refused or failed on rank" + no_ +
+             std::to_string(key_.payload_bytes / 1000000) + " MB) is not stored, " + why("refused or failed on rank") +
              "; next try after " + std::to_string(STORE_RETRY.count()) + " s at the earliest");
         marks_[storing_].not_before = now + STORE_RETRY;
         abort();

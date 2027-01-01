@@ -559,7 +559,7 @@ private:
     bool nvme_collect_acks(const TpCmdHeader& hdr,
                            const nvme_prefix::Metadata& key,
                            const std::vector<int>& sent,
-                           std::string* no = nullptr);
+                           std::string* no = nullptr, bool* answered = nullptr);
     void nvme_send_ack(const TpCmdHeader& hdr, bool success,
                        const nvme_prefix::Metadata& meta);
     void nvme_worker_check(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);

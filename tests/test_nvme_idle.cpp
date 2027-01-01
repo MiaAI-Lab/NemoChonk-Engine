@@ -48,6 +48,10 @@ struct Lane {
     int count[7] = {};
     int fail_rank = -1;            // This rank answers no to fail_op, after it has done it.
     RankOp fail_op = RankOp::Write;
+    bool lost = false;             // lost_op reaches only ranks 0 and 1.
+    RankOp lost_op = RankOp::Write;
+    int silent_rank = -1;          // This rank does silent_op, and its answer does not arrive.
+    RankOp silent_op = RankOp::Write;
 
     explicit Lane(uint64_t max_files = 100, uint64_t idle_s = 60) {
         std::string pattern = (fs::temp_directory_path() / "nc-nvme-idle-XXXXXX").string();
@@ -77,16 +81,20 @@ struct Lane {
     }
     bool run(const RankCommand& c, std::string& no) {
         ++count[static_cast<int>(c.op)];
-        bool all = true;
-        for (int r = 0; r < WORLD; ++r) {
+        const bool sent = !(lost && c.op == lost_op);
+        bool own_ok = true, answered = true;
+        std::string others;
+        for (int r = 0; r < (sent ? WORLD : 2); ++r) {
             bool ok = cache[r] && run_on_rank(*cache[r], c, [r](uint64_t off, void* dst, size_t n) {
                 std::memset(dst, static_cast<int>(off >> 20) + r, n);
                 return true;
             });
             if (r == fail_rank && c.op == fail_op) ok = false;
-            if (!ok) { all = false; no += " " + std::to_string(r); }
+            if (r == 0) own_ok = ok;
+            else if (r == silent_rank && c.op == silent_op) answered = false;
+            else if (!ok) others += " " + std::to_string(r);
         }
-        return all;
+        return rank_result(sent, own_ok, others, answered, no) == RankResult::Done;
     }
     int ops(RankOp op) const { return count[static_cast<int>(op)]; }
     // One request from its admission to the end of its answer.
@@ -863,6 +871,124 @@ void test_worker_takes_pages() {
     }
 }
 
+void test_rank_result() {
+    std::string no = "x";
+    CHECK(rank_result(true, true, "", true, no) == RankResult::Done && no.empty());
+    // Not built, or not sent to every rank: no rank is named, whatever the ranks that got it did.
+    for (bool own_ok : {false, true}) {
+        for (const char* others : {"", " 1", " 1 3"}) {
+            for (bool answered : {false, true}) {
+                no = "x";
+                CHECK(rank_result(false, own_ok, others, answered, no) == RankResult::NotSent && no.empty());
+            }
+        }
+    }
+    // A rank that said no, whether the others answered or not.
+    for (bool answered : {false, true}) {
+        CHECK(rank_result(true, false, "", answered, no) == RankResult::Failed && no == " 0");
+        CHECK(rank_result(true, true, " 2", answered, no) == RankResult::Failed && no == " 2");
+        CHECK(rank_result(true, false, " 1 3", answered, no) == RankResult::Failed && no == " 0 1 3");
+    }
+    // Only an answer is missing: that is the network again, and no rank is named.
+    no = "x";
+    CHECK(rank_result(true, true, "", false, no) == RankResult::NotSent && no.empty());
+}
+
+// A command that did not reach every rank says nothing about the file.
+void test_command_not_sent() {
+    const auto a = text(40000, 1);
+    {
+        Lane l;
+        l.ask(0, a, T0); l.settle(T0 + seconds(60));
+        const Metadata key = l.cache[0]->describe(snap(a));
+        // The check before a load.
+        l.lost = true; l.lost_op = RankOp::Check;
+        CHECK(!l.store->usable(key));
+        l.lost = false;
+        // The load, as nvme_load_prefix sorts it: rank 0 did not read, and the one rank that got the command said no.
+        std::string no;
+        if (rank_result(false, false, " 1", true, no) == RankResult::Failed) l.store->unreadable(key, no);
+        l.store->unreadable(key, no);
+        CHECK(l.has(a) && l.files("") == 1 && l.log.empty() && l.ops(RankOp::Drop) == 0);
+        l.settle(T0 + seconds(5000));               // It still counts as stored.
+        CHECK(l.ops(RankOp::Begin) == 1 && !l.store->wait(T0 + seconds(5000)) && l.store->usable(key));
+        // A rank that could not read its file: the file is deleted on all ranks, and the line names the rank.
+        if (rank_result(true, true, " 2", true, no) == RankResult::Failed) l.store->unreadable(key, no);
+        CHECK(l.files("") == 0 && l.log.size() == 1);
+        CHECK(l.log[0].find("is deleted on all ranks, because it is missing or could not be loaded on rank 2") != std::string::npos);
+        l.settle(T0 + seconds(6000));
+        CHECK(l.has(a) && l.ops(RankOp::Begin) == 2);
+    }
+    // A store: it fails, and its line says that the command was not sent, also when a rank failed as well.
+    for (RankOp op : {RankOp::Begin, RankOp::Write, RankOp::Publish}) {
+        for (int fail_rank : {-1, 0, 1}) {
+            Lane l;
+            l.lost = true; l.lost_op = op;
+            l.fail_rank = fail_rank; l.fail_op = op;
+            l.ask(0, a, T0); l.settle(T0 + seconds(60));
+            CHECK(l.files("") == 0 && l.log.size() == 1);
+            CHECK(l.log[0].find("is not stored, the command did not reach every rank; next try after") != std::string::npos);
+            l.lost = false; l.fail_rank = -1;
+            l.settle(T0 + seconds(60) + STORE_RETRY);
+            CHECK(l.has(a) && l.files("") == 1 && l.log.size() == 1);
+        }
+    }
+    // No line of a failed store has an empty reason.
+    for (RankOp op : {RankOp::Begin, RankOp::Write, RankOp::Publish}) {
+        for (int fail_rank = 0; fail_rank < WORLD; ++fail_rank) {
+            Lane l;
+            l.fail_rank = fail_rank; l.fail_op = op;
+            l.ask(0, a, T0); l.settle(T0 + seconds(60));
+            const std::string reason = "is not stored, refused or failed on rank " + std::to_string(fail_rank) + "; next try after";
+            CHECK(l.files("") == 0 && l.log.size() == 1 && l.log[0].find(reason) != std::string::npos);
+        }
+    }
+    { // At the start.
+        Lane l;
+        l.lost = true; l.lost_op = RankOp::KeepOnly;
+        CHECK(!l.store->start() && l.log.size() == 1);
+        CHECK(l.log[0].find("because the command did not reach every rank") != std::string::npos);
+    }
+}
+
+// A rank whose answer does not arrive says as little about the file as a command that was not sent.
+void test_answer_missing() {
+    const auto a = text(40000, 1);
+    {
+        Lane l;
+        l.ask(0, a, T0); l.settle(T0 + seconds(60));
+        const Metadata key = l.cache[0]->describe(snap(a));
+        l.silent_rank = 2; l.silent_op = RankOp::Check;
+        CHECK(!l.store->usable(key));               // The check before a load.
+        std::string no;                             // The load, as nvme_load_prefix sorts it.
+        if (rank_result(true, true, "", false, no) == RankResult::Failed) l.store->unreadable(key, no);
+        CHECK(l.has(a) && l.files("") == 1 && l.log.empty() && l.ops(RankOp::Drop) == 0);
+        l.settle(T0 + seconds(5000));               // It still counts as stored.
+        CHECK(l.ops(RankOp::Begin) == 1 && !l.store->wait(T0 + seconds(5000)));
+        // Another rank said that it does not have the file: that one is named, and the file is deleted.
+        CHECK(l.cache[3]->drop(key));
+        CHECK(!l.store->usable(key) && l.files("") == 0 && l.log.size() == 1);
+        CHECK(l.log[0].find("could not be loaded on rank 3") != std::string::npos && l.log[0].find("rank 2") == std::string::npos);
+    }
+    // A store fails, with the reason of a command that was not sent, and is tried again.
+    for (RankOp op : {RankOp::Begin, RankOp::Write, RankOp::Publish}) {
+        Lane l;
+        l.silent_rank = 2; l.silent_op = op;
+        l.ask(0, a, T0); l.settle(T0 + seconds(60));
+        CHECK(l.files("") == 0 && l.log.size() == 1);
+        CHECK(l.log[0].find("is not stored, the command did not reach every rank; next try after") != std::string::npos);
+        l.silent_rank = -1;
+        l.settle(T0 + seconds(60) + STORE_RETRY);
+        CHECK(l.has(a) && l.files("") == 1 && l.log.size() == 1);
+    }
+    { // A rank that said no is named, also when the answer of another one is missing.
+        Lane l;
+        l.silent_rank = 2; l.fail_rank = 3;
+        l.ask(0, a, T0); l.settle(T0 + seconds(60));
+        CHECK(l.log.size() == 1 && l.log[0].find("is not stored, refused or failed on rank 3; next try after") != std::string::npos);
+    }
+}
+
 void test_room() {
     const auto a = text(40000, 1), b = text(40000, 2), c = text(40000, 3), d = text(40000, 4);
     const auto store = [](Lane& l, int place, const std::vector<int32_t>& t, int at) {
@@ -968,6 +1094,9 @@ int main() {
     test_reply_state_of_a_prompt();
     test_reply_while_its_state_is_stored();
     test_worker_takes_pages();
+    test_rank_result();
+    test_command_not_sent();
+    test_answer_missing();
     test_room();
     test_without_direct_io();
     test_equal_stores();
