@@ -870,6 +870,7 @@ void set_gdp_wy_prep_v2_h10(bool enable);
 void set_gdp_wy_prep_v2_opt_override(int mode); // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
 void set_gdp_wy_prep_pair_override(int mode);   // Round 30 Bet 2B: -1=env(default on for H=20), 0=off, 1=on
 void set_gdp_wy_scan_cpasync_override(int mode); // Round 30 Bet 2A: -1=env(default on for H=20), 0=off, 1=on
+void set_gdp_ks_override(int mode);                          // -1 = NC_GDP_KS (default 1), 0 = WY kernels, 1 = KS kernels (H=20)
 void set_gdp_h20_opt_override(int tf32_mode, int scan2vt_mode); // Round 35 W2: H=20 TF32+TRIM_TRI & 2VT_pipe
 void set_gdp_wy_r2_override(int tf32_mode, int overlap_mode); // Round 2: -1=env(default on), 0=off, 1=on
 void set_gdp_wy_scan_2vt_override(int mode); // Round 3 Astra #5: 512T 2-V-tile shared-B WY scan (-1=env/default on, 0=off, 1=on)
