@@ -201,6 +201,20 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
+    def test_forced_tool_ends_at_reasoning_after_the_arguments(self):
+        tools = [{"name": "calc", "input_schema": {"type": "object"}}]
+        st, _, raw = self.post(
+            self.ids('[TOOL_CALLS]calc[ARGS]{"x":3}[THINK]'),
+            tools=tools,
+            tool_choice={"type": "tool", "name": "calc"},
+            messages=[{"role": "user", "content": "calc 3"}],
+        )
+        self.assertEqual(st, 200)
+        self.assertIn(self.ids("[THINK]")[0], self.engine.requests[0]["stop_ids"])
+        d = json.loads(raw)
+        self.assertEqual(d["stop_reason"], "tool_use")
+        self.assertEqual([(b["name"], b["input"]) for b in d["content"]], [("calc", {"x": 3})])
+
     def test_streaming_flushes_incomplete_utf8_before_control_tokens(self):
         # Single leading byte of a multi-byte UTF-8 char (0xE2) followed immediately by [/THINK]
         # must flush as U+FFFD inside thinking instead of swallowing [/THINK] into utf8_pending.

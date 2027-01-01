@@ -6,6 +6,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 
 ### Fixed
 - **A non-streamed reply ran on past its `stop` string** until the model ended it or hit `max_tokens`: `/v1/chat/completions` and `/v1/completions` cut the text only after the engine finished, so the slot stayed busy and the client waited for tokens it never got. A match now ends the engine request at the token that completes it, as streamed replies already did (`_StopWatch` in `server/http_server.py`). Chat matches only the answer text, as before: never reasoning or tool calls. Replies without `stop` are unchanged (`tests/test_stop.py`).
+- **Forced tool calls answered without a call** when the model opened `[THINK]` right after the call's arguments: the reply ran on into reasoning, the arguments failed as JSON, and `/v1/chat/completions` answered plain text while `/v1/messages` answered 502. On 25 Dec, on our DGX Spark build, this hit 8 of 20 `tool_choice` requests naming a function. A forced call now stops on `[THINK]` too and ends there (`ForcedTool.end_ids` in `server/tekken_tokenizer.py`), and a parsed forced call reports `finish_reason` `"tool_calls"` however it ended.
 
 ## v1.1 — 2026-12-30
 

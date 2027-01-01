@@ -1302,7 +1302,7 @@ def make_handler(
                     req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
-                    req["stop_ids"].append(forced.start_id)
+                    req["stop_ids"] += forced.end_ids
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
@@ -1609,6 +1609,7 @@ def make_handler(
                     try:
                         tool_calls = [forced.parse(tokenizer, gen_ids)]
                         reasoning, content = None, None
+                        saw_eos = True  # parse found the call's end: EOS, a second call marker or [THINK]
                     except (ValueError, RecursionError):
                         # Return a plain text 200 response with no tool_calls so OpenAI SDK clients can retry formatting.
                         raw_ids = [t for t in gen_ids if t != tokenizer.eos_id]
@@ -1819,7 +1820,7 @@ def make_handler(
                     req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
-                    req["stop_ids"].append(forced.start_id)
+                    req["stop_ids"] += forced.end_ids
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 call_tok = tokenizer.special_id("[TOOL_CALLS]")
