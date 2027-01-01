@@ -394,6 +394,52 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 | `MAX_BATCH` | `8192` | `10240` | `16384` | Prefill chunk batch cap |
 | `K5_ADAPTER` | `0` | `0` | `0` | Opt-in (`1`) BF16 `K=5` MoE healing adapter by [Aldo Zampatti (`@azampatti`)](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) — auto-downloads & syncs `adapter.safetensors` (`0` = default exact lossless `K=10`) |
 
+### Per-rank weight sets (lossless Flash)
+
+A **rank set** is a model folder for one tensor-parallel rank: the trunk's expert tensors (`layers.<i>.experts.<j>`, `w1` and `w2`, weight and scale) are cut to that rank's part, every other tensor (the drafter's `mtp_layers` experts included) and `params.json` / `tekken.json` are stored whole. For TP=4 lossless Flash one set is **`~90 GiB` per box** against `~241 GiB` for the whole checkpoint, so each rank can read its weights from its own disk instead of the shared export. Contributed and tested by **Motivewaver ([@Motivewaver](https://github.com/Motivewaver))** on 4× DGX Spark, bare metal (no Docker); the `~90 GiB` is the contributor's measurement there.
+
+Build one set per box from the whole checkpoint, which is only read, and check it. `--out` must not exist yet, `--rank` counts from `0`, `--ranks` is `2`, `4` (default) or `8`:
+
+```bash
+# Rank 1 of 4: writes /models/flash-rank1 (built in /models/flash-rank1.partial and renamed when finished)
+python3 scripts/build_rank_local.py build --source /mnt/ckpt --out /models/flash-rank1 --rank 1 --ranks 4
+
+# Re-read the set: manifest, size and SHA-256 of every file, stored shape of every cut tensor
+python3 scripts/build_rank_local.py check --dir /models/flash-rank1
+
+# Also compare every tensor byte for byte with the whole checkpoint
+python3 scripts/build_rank_local.py check --dir /models/flash-rank1 --source /mnt/ckpt
+```
+
+The tool needs only the Python standard library (no `numpy`). Each set carries a manifest `rank-local.json` (format version, rank, rank count, size and hash of every file, one record per cut tensor) and an empty `.complete` file that is written last.
+
+To build and check the sets of **all boxes with one command**, use `fanout` from any machine that reaches the boxes over `ssh`. The boxes are ssh destinations in rank order: the first is rank `0`, and their number (`2`, `4` or `8`) is the rank count, so there is no `--ranks` here:
+
+```bash
+# Preview: contacts no box, writes nothing, prints one build and one check command line per box
+python3 scripts/build_rank_local.py fanout --source /mnt/ckpt --out /models/flash-rank --print spark1 spark2 spark3 spark4
+
+# Build and check: spark1 gets rank 0, spark2 rank 1, ... one box after another
+python3 scripts/build_rank_local.py fanout --source /mnt/ckpt --out /models/flash-rank spark1 spark2 spark3 spark4
+```
+
+On each box it runs `build` for that box's rank and then `check --source`, as `ssh -o BatchMode=yes <box> python3 - ...` with the tool itself on standard input. A box therefore needs only `python3` and the whole checkpoint under the `--source` path, for example as a network mount; it needs nothing of this repository, and `--source` and `--out` are the same paths on every box. The boxes are done one after another, so the whole checkpoint has one reader at a time. `fanout` never waits for typed input: a box that asks for a password counts as failed (set up key-based `ssh` first). It stops at the first box whose `build` or `check` fails, names that box and contacts no later one; the sets of the boxes before it stay. Started again it does not skip a finished box (`build` refuses a folder that exists), so finish the remaining boxes with their command lines from `--print`. `fanout` was proven by its host test (`tests/test_rank_local_fanout.py`, with a stand-in for `ssh`) and by `--print` only; the contributor never ran it against real boxes, whose sets were built one by one with `build`.
+
+Start each rank with **its own set as its model folder**, e.g. `--model-dir /models/flash-rank1 --tp 4 --rank 1` for rank 1. A whole checkpoint without `rank-local.json` still loads, and every rank gets the same bytes as before; new is that the expert loader checks the stored shape of every expert tensor on that path too (see the limits below). A set holds the checkpoint's files only (weight shards, index, `params.json`, `tekken.json`); anything else kept in the checkpoint folder, such as the PCA sidecar `nc_pca256.bin`, is not copied into it, so pass `--pca-sidecar` with its own path — where the LM head is sharded across the TP ranks, a sidecar that fails to load ends the load on that rank.
+
+The engine **refuses a set of another rank**: before the first weight is read it compares `rank-local.json` with its own `--rank` / `--tp` and ends the load with one `[loader]` line when the rank, the rank count or the format version differ, when the manifest cannot be read or lacks one of the three, or when `.complete` is missing. A cut expert tensor in a folder without a manifest is refused as well, as is an expert tensor whose shape is neither the whole nor the cut one.
+
+Limits — what was and was not tested:
+
+- Built, checked and loaded for **lossless Flash only** (`NemoChonk-Flash-422B`).
+- The expert loader now checks the stored shape of every expert tensor, also in a whole checkpoint, and ends the load on any shape that is neither the whole nor the cut one. Loading a whole checkpoint through it was run for **lossless Flash only**: not for Nano, and not for a FITQ-2 checkpoint whose drafter (`mtp_layers`) is stored lossless, which goes through the same loader.
+- A **FITQ-2** checkpoint has no tensors to cut, and the tool refuses it.
+- A set of a **Nano** checkpoint was never built or loaded; nothing is claimed for it.
+- Sets can be built for `2`, `4` and `8` ranks, but only **four ranks** were run on hardware.
+- The engine's `--tp` takes `1`, `2` or `4`, so a set for `8` ranks cannot be started until the engine supports 8 ranks.
+- Whether the engine runs the lossless model on 2 boxes is not claimed.
+- The Docker launchers (`start-flash-tp4.sh` and friends) were not run with rank sets; nothing is claimed for rank sets under them.
+
 ### Optional Opt-In `K=5` MoE Healing Adapter (`K5_ADAPTER=1`)
 
 By default, Flash launches run exact lossless `K=10` trunk routing (`K5_ADAPTER=0`). For **`+13% to +34%` higher decode throughput** on `NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw` (not mathematically lossless — prunes trunk MoE routing from `K=10` to `K=5` and heals it with a `293 MB` KL-distilled BF16 residual adapter while keeping the MTP drafter at `K=10`), you can opt in to the plug-in adapter created by **Aldo Zampatti ([@azampatti](https://github.com/azampatti))** ([Hugging Face](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) · [GitHub](https://github.com/azampatti/NemoChonk-Flash-422B-K5-Adapter)):

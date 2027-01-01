@@ -6,7 +6,7 @@
 #   make -j8 TARGET=spark       # Build for DGX Spark (sm_121a) only
 #   make -j8 TARGET=pro6000     # Build for RTX PRO 6000 (sm_120a) only
 #   make test                   # Run host tests, then GPU numerical parity + microbench suite
-#   make test-host              # Build/run C++ host tests + Python PCA-builder synth test (no CUDA/GPU; Python+numpy)
+#   make test-host              # Build/run C++ host tests + Python tests (no CUDA/GPU; the rank-set tool tests need python3 only, the others also numpy; prints SKIP where either is missing)
 
 CUDA_ROOT ?= $(shell if [ -d /usr/local/cuda ]; then echo /usr/local/cuda; elif [ -n "$$CUDA_HOME" ] && [ -d "$$CUDA_HOME" ]; then echo "$$CUDA_HOME"; else echo /usr/local/cuda; fi)
 NVCC      ?= $(shell if command -v nvcc >/dev/null 2>&1; then echo nvcc; elif [ -x "$(CUDA_ROOT)/bin/nvcc" ]; then echo "$(CUDA_ROOT)/bin/nvcc"; else echo nvcc; fi)
@@ -66,8 +66,10 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(BUILD_DIR)/test_expert_slice $(BUILD_DIR)/test_rank_set
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
+# Python tests that need the standard library only: test-host runs them with or without numpy.
+PY_TESTS_STDLIB := tests/test_build_rank_local.py tests/test_rank_local_fanout.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -114,6 +116,13 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 
 test-host: $(HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
+	@PY="$(PYTHON)"; [ -x .venv/bin/python3 ] && PY=".venv/bin/python3"; \
+	if command -v "$$PY" >/dev/null 2>&1; then \
+		echo "$(PY_TESTS_STDLIB)"; \
+		"$$PY" -m unittest -q $(PY_TESTS_STDLIB); \
+	else \
+		echo "SKIP $(PY_TESTS_STDLIB) ($$PY not installed)"; \
+	fi
 	@PY="$(PYTHON)"; [ -x .venv/bin/python3 ] && PY=".venv/bin/python3"; \
 	if "$$PY" -c "import numpy" 2>/dev/null; then \
 		echo "$(PY_TESTS)"; \
