@@ -3,9 +3,11 @@
 #include "nc_rdma.h"
 #include <cfloat>
 #include "nc_shm_ring.h"
+#include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_vision.h"
 #include "nc_weights.h"
+#include "nc_upload_ring.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16930,6 +16932,217 @@ static void test_round34_wave3_kernels(cublasLtHandle_t lt, cudaStream_t stream)
     }
 }
 
+static void test_mtp_catchup_nobcast(cudaStream_t stream, bool run_bench) {
+    std::printf("\n--- Suite 71: Rank-local MTP catch-up reconstruction (bit-identical) ---\n");
+    constexpr int D = 64, FINAL_ROWS = 8, NUM_SLOTS = 3;
+    const int trunk_row0[] = {0, 3, 6};
+    const int full_rows[] = {3, 3, 2};
+    const int j0[] = {0, 1, 0};
+    const TpLaneWire lanes[] = {
+        {2, 0, 3, 1048570},
+        {0, 3, 2, 8191},
+        {1, 5, 2, 123456},
+    };
+    std::vector<int32_t> sources;
+    for (int l = 0; l < 3; ++l) {
+        for (int j = j0[l]; j < full_rows[l]; ++j) {
+            sources.push_back(tp_mtp_catchup_hidden_source(j, lanes[l].slot_id, trunk_row0[l]));
+        }
+    }
+    constexpr int ROWS = 7;
+    if (sources.size() != ROWS) std::abort();
+
+    std::vector<uint16_t> h_final(FINAL_ROWS * D), h_slots(NUM_SLOTS * D);
+    for (size_t i = 0; i < h_final.size(); ++i) h_final[i] = static_cast<uint16_t>(0x3f80 + i * 37);
+    for (size_t i = 0; i < h_slots.size(); ++i) h_slots[i] = static_cast<uint16_t>(0xbf80 + i * 53);
+    h_final[0] = 0x7fc0;
+    h_final[1] = 0x7f80;
+    h_final[2] = 0x8000;
+    h_slots[0] = 0x0001;
+
+    std::vector<uint16_t> expected(ROWS * D);
+    size_t row = 0;
+    for (int l = 0; l < 3; ++l) {
+        for (int j = j0[l]; j < full_rows[l]; ++j, ++row) {
+            const uint16_t* src = (j == 0)
+                ? h_slots.data() + lanes[l].slot_id * D
+                : h_final.data() + (trunk_row0[l] + j - 1) * D;
+            std::memcpy(expected.data() + row * D, src, D * sizeof(uint16_t));
+        }
+    }
+
+    std::vector<void*> allocs;
+    auto alloc = [&](size_t bytes) {
+        void* p = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&p, bytes));
+        allocs.push_back(p);
+        return p;
+    };
+    auto* d_final = static_cast<__nv_bfloat16*>(alloc(h_final.size() * sizeof(uint16_t)));
+    auto* d_dst = static_cast<__nv_bfloat16*>(alloc(expected.size() * sizeof(uint16_t)));
+    auto* d_legacy = static_cast<__nv_bfloat16*>(alloc(expected.size() * sizeof(uint16_t)));
+    __nv_bfloat16* d_slots[NUM_SLOTS];
+    const __nv_bfloat16* slot_ptrs[NUM_SLOTS];
+    for (int s = 0; s < NUM_SLOTS; ++s) {
+        d_slots[s] = static_cast<__nv_bfloat16*>(alloc(D * sizeof(uint16_t)));
+        slot_ptrs[s] = d_slots[s];
+        NC_CUDA_CHECK(cudaMemcpy(d_slots[s], h_slots.data() + s * D, D * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    }
+    NC_CUDA_CHECK(cudaMemcpy(d_final, h_final.data(), h_final.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+    copy_mtp_hidden_rows(d_dst, d_final, FINAL_ROWS, slot_ptrs, NUM_SLOTS,
+                         sources.data(), ROWS, D, stream);
+    row = 0;
+    for (int l = 0; l < 3; ++l) {
+        for (int j = j0[l]; j < full_rows[l]; ++j, ++row) {
+            const __nv_bfloat16* src = (j == 0)
+                ? d_slots[lanes[l].slot_id]
+                : d_final + (trunk_row0[l] + j - 1) * D;
+            NC_CUDA_CHECK(cudaMemcpyAsync(d_legacy + row * D, src, D * sizeof(uint16_t),
+                                          cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<uint16_t> got(ROWS * D), legacy(ROWS * D);
+    NC_CUDA_CHECK(cudaMemcpy(got.data(), d_dst, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(legacy.data(), d_legacy, legacy.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    auto diff_count = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+        int diffs = 0;
+        for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) ++diffs;
+        return diffs;
+    };
+    const int local_diffs = diff_count(got, expected);
+    const int fallback_diffs = diff_count(legacy, expected) + diff_count(got, legacy);
+    check_pass("71A: mixed rank-local batched rows are bit-identical", local_diffs == 0,
+               local_diffs, "bit_diffs");
+    check_pass("71B: manual legacy-copy comparator has exact parity", fallback_diffs == 0,
+               fallback_diffs, "bit_diffs");
+
+    NC_CUDA_CHECK(cudaMemsetAsync(d_dst, 0xa5, expected.size() * sizeof(uint16_t), stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    copy_mtp_hidden_rows(d_dst, d_final, FINAL_ROWS, slot_ptrs, NUM_SLOTS,
+                         sources.data(), ROWS, D, stream);
+    NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    NC_CUDA_CHECK(cudaMemcpy(got.data(), d_dst, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    int graph_diffs = diff_count(got, expected);
+
+    for (auto& v : h_final) v ^= 0x5a5a;
+    for (auto& v : h_slots) v ^= 0x5a5a;
+    NC_CUDA_CHECK(cudaMemcpyAsync(d_final, h_final.data(), h_final.size() * sizeof(uint16_t),
+                                  cudaMemcpyHostToDevice, stream));
+    for (int s = 0; s < NUM_SLOTS; ++s) {
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_slots[s], h_slots.data() + s * D, D * sizeof(uint16_t),
+                                      cudaMemcpyHostToDevice, stream));
+    }
+    row = 0;
+    for (int l = 0; l < 3; ++l) {
+        for (int j = j0[l]; j < full_rows[l]; ++j, ++row) {
+            const uint16_t* src = (j == 0)
+                ? h_slots.data() + lanes[l].slot_id * D
+                : h_final.data() + (trunk_row0[l] + j - 1) * D;
+            std::memcpy(expected.data() + row * D, src, D * sizeof(uint16_t));
+        }
+    }
+    NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    NC_CUDA_CHECK(cudaMemcpy(got.data(), d_dst, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    graph_diffs += diff_count(got, expected);
+    check_pass("71C: row-copy graph capture and replay are bit-identical", graph_diffs == 0,
+               graph_diffs, "bit_diffs");
+    NC_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    NC_CUDA_CHECK(cudaGraphDestroy(graph));
+
+    {
+        // Regression for immediate original-host-source overwrite: PinnedUploadRing must
+        // stage the source before returning, so this reuse cannot change queued H2D bytes.
+        constexpr int TOKEN_COUNT = 32;
+        constexpr size_t TOKEN_BYTES = TOKEN_COUNT * sizeof(int);
+        std::vector<int> host_tokens(TOKEN_COUNT), readback(TOKEN_COUNT);
+        for (int i = 0; i < TOKEN_COUNT; ++i) host_tokens[i] = 0x51a70000 + i * 977;
+        const std::vector<int> expected_tokens = host_tokens;
+        auto* device_tokens = static_cast<int*>(alloc(TOKEN_BYTES));
+        nc::PinnedUploadRing upload_ring;
+        upload_ring.upload(device_tokens, host_tokens.data(), TOKEN_BYTES, stream);
+        std::fill(host_tokens.begin(), host_tokens.end(), static_cast<int>(0xdeadbeef));
+        NC_CUDA_CHECK(cudaMemcpyAsync(readback.data(), device_tokens, TOKEN_BYTES,
+                                      cudaMemcpyDeviceToHost, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        int staging_diffs = 0;
+        for (int i = 0; i < TOKEN_COUNT; ++i) {
+            if (readback[i] != expected_tokens[i]) ++staging_diffs;
+        }
+        check_pass("71E: upload-ring staging survives immediate host-source overwrite",
+                   staging_diffs == 0, staging_diffs, "bit_diffs");
+    }
+
+    if (run_bench) {
+        constexpr int BD = 3072, BR = 32, BF = 32, BS = 4;
+        constexpr size_t FLUSH_BYTES = 64ULL << 20;
+        std::vector<uint16_t> hf(BF * BD), hs(BS * BD), hc(BR * BD);
+        std::vector<int32_t> bsources(BR);
+        for (size_t i = 0; i < hf.size(); ++i) hf[i] = static_cast<uint16_t>(0x3000 + i * 13);
+        for (size_t i = 0; i < hs.size(); ++i) hs[i] = static_cast<uint16_t>(0xb000 + i * 17);
+        for (int i = 0; i < BR; ++i) {
+            bsources[i] = (i % 5 == 0) ? tp_mtp_slot_hidden_source(i % BS) : (i * 7) % BF;
+            const uint16_t* src = (bsources[i] >= 0)
+                ? hf.data() + static_cast<size_t>(bsources[i]) * BD
+                : hs.data() + static_cast<size_t>(-1 - bsources[i]) * BD;
+            std::memcpy(hc.data() + static_cast<size_t>(i) * BD, src, BD * sizeof(uint16_t));
+        }
+        auto* bf = static_cast<__nv_bfloat16*>(alloc(hf.size() * sizeof(uint16_t)));
+        auto* bdst = static_cast<__nv_bfloat16*>(alloc(hc.size() * sizeof(uint16_t)));
+        auto* bcontig = static_cast<__nv_bfloat16*>(alloc(hc.size() * sizeof(uint16_t)));
+        auto* flush = alloc(FLUSH_BYTES);
+        __nv_bfloat16* bslots[BS];
+        const __nv_bfloat16* bslot_ptrs[BS];
+        for (int s = 0; s < BS; ++s) {
+            bslots[s] = static_cast<__nv_bfloat16*>(alloc(BD * sizeof(uint16_t)));
+            bslot_ptrs[s] = bslots[s];
+            NC_CUDA_CHECK(cudaMemcpy(bslots[s], hs.data() + s * BD, BD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        }
+        NC_CUDA_CHECK(cudaMemcpy(bf, hf.data(), hf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(bcontig, hc.data(), hc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        cudaEvent_t begin = nullptr, end = nullptr;
+        NC_CUDA_CHECK(cudaEventCreate(&begin));
+        NC_CUDA_CHECK(cudaEventCreate(&end));
+        auto median_us = [&](bool local) {
+            std::vector<float> samples;
+            for (int it = 0; it < 12; ++it) {
+                NC_CUDA_CHECK(cudaMemsetAsync(flush, it, FLUSH_BYTES, stream));
+                NC_CUDA_CHECK(cudaEventRecord(begin, stream));
+                if (local) {
+                    copy_mtp_hidden_rows(bdst, bf, BF, bslot_ptrs, BS, bsources.data(), BR, BD, stream);
+                } else {
+                    NC_CUDA_CHECK(cudaMemcpyAsync(bdst, bcontig, hc.size() * sizeof(uint16_t),
+                                                  cudaMemcpyDeviceToDevice, stream));
+                }
+                NC_CUDA_CHECK(cudaEventRecord(end, stream));
+                NC_CUDA_CHECK(cudaEventSynchronize(end));
+                float ms = 0.0f;
+                NC_CUDA_CHECK(cudaEventElapsedTime(&ms, begin, end));
+                samples.push_back(ms * 1000.0f);
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        const float local_us = median_us(true);
+        const float contig_us = median_us(false);
+        std::printf("  [Bench 71D cold-L2 rows=%d D=%d] local_rows=%.2f us contiguous_D2D=%.2f us "
+                    "(median of 12; 64 MiB flush; device copies only, not RDMA)\n",
+                    BR, BD, local_us, contig_us);
+        NC_CUDA_CHECK(cudaEventDestroy(begin));
+        NC_CUDA_CHECK(cudaEventDestroy(end));
+    }
+
+    for (void* p : allocs) cudaFree(p);
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -16942,6 +17155,7 @@ int main(int argc, char** argv) {
     bool only_66 = false;
     bool only_67 = false;
     bool only_68 = false;
+    bool only_mtp_catchup = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -16956,6 +17170,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-66") only_66 = true;
         if (std::string(argv[i]) == "--only-67") only_67 = true;
         if (std::string(argv[i]) == "--only-68") only_68 = true;
+        if (std::string(argv[i]) == "--only-mtp-catchup") only_mtp_catchup = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -17007,6 +17222,13 @@ int main(int argc, char** argv) {
     }
     if (only_63) {
         test_rdma_ar_wide_v2_exactness(stream);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (only_mtp_catchup) {
+        test_mtp_catchup_nobcast(stream, true);
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -17919,6 +18141,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    test_mtp_catchup_nobcast(stream, run_bench);
 
     cublasLtDestroy(lt);
     cudaStreamDestroy(stream);

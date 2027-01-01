@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -48,6 +49,75 @@ struct TpLaneWire {
     int32_t rows      = 0;
     int32_t start_pos = 0;
 };
+
+constexpr int32_t TP_MTP_CACHE_ONLY_HAS_MM    = 1;
+constexpr int32_t TP_MTP_CACHE_ONLY_SKIP_H    = 2;
+constexpr int32_t TP_MTP_CACHE_ONLY_ROW_PAR   = 4;
+constexpr int32_t TP_MTP_CACHE_LANES_LOCAL_H  = 1;
+
+struct TpMtpCatchupRowWire {
+    int32_t token_id      = 0;
+    int32_t hidden_source = 0; // >= 0: final_hidden row; < 0: slot -1 - hidden_source
+};
+
+inline int32_t tp_mtp_cache_only_flags(bool has_mm, bool skip_bcast_h, bool row_par) {
+    return (has_mm ? TP_MTP_CACHE_ONLY_HAS_MM : 0) |
+           (skip_bcast_h ? TP_MTP_CACHE_ONLY_SKIP_H : 0) |
+           (row_par ? TP_MTP_CACHE_ONLY_ROW_PAR : 0);
+}
+
+inline bool tp_mtp_cache_only_flag(int32_t flags, int32_t mask) {
+    return (flags & mask) != 0;
+}
+
+inline bool tp_mtp_cache_lanes_local_h(int32_t flags) {
+    return (flags & TP_MTP_CACHE_LANES_LOCAL_H) != 0;
+}
+
+inline bool tp_mtp_hidden_broadcast_skipped(const void* prev_hidden, const void* final_hidden) {
+    return prev_hidden == final_hidden;
+}
+
+inline int32_t tp_mtp_slot_hidden_source(int slot_id) {
+    return -1 - slot_id;
+}
+
+inline int32_t tp_mtp_catchup_hidden_source(int j, int slot_id, int trunk_row0) {
+    return (j == 0) ? tp_mtp_slot_hidden_source(slot_id) : trunk_row0 + j - 1;
+}
+
+inline bool tp_mtp_catchup_nobcast_enabled(const char* env) {
+    return env != nullptr && std::atoi(env) != 0; // Opt-in; unset and "0" retain broadcasts.
+}
+
+inline bool tp_mtp_catchup_local_requested(bool tp_active, bool is_master, bool cache_only, bool nobcast_enabled) {
+    return tp_active && is_master && cache_only && nobcast_enabled;
+}
+
+inline bool tp_mtp_catchup_slot_source_usable(int32_t source, bool synced, bool present) {
+    return source >= 0 || (synced && present);
+}
+
+inline bool tp_mtp_catchup_graph_allowed(bool allow_graph, bool local_inputs) {
+    return allow_graph && !local_inputs;
+}
+
+inline size_t tp_mtp_catchup_payload_bytes(int num_lanes, int total_rows, bool local_h) {
+    if (num_lanes < 0 || total_rows < 0) return 0;
+    return static_cast<size_t>(num_lanes) * sizeof(TpLaneWire) +
+           (local_h ? static_cast<size_t>(total_rows) * sizeof(TpMtpCatchupRowWire) : 0);
+}
+
+inline bool tp_mtp_catchup_payload_size_valid(size_t actual, int num_lanes, int total_rows, bool local_h) {
+    return num_lanes >= 0 && total_rows >= 0 &&
+           actual == tp_mtp_catchup_payload_bytes(num_lanes, total_rows, local_h);
+}
+
+inline bool tp_mtp_catchup_source_valid(int32_t source, int final_hidden_rows, int num_slots) {
+    if (source >= 0) return source < final_hidden_rows;
+    const int64_t slot = -static_cast<int64_t>(source) - 1;
+    return slot < num_slots;
+}
 
 struct TpCmdHeader {
     uint32_t op           = 0; // TpOp

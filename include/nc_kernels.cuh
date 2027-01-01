@@ -1375,6 +1375,19 @@ void launch_mtp_concat_norms(
     int T, int D, float eps,
     cudaStream_t stream);
 
+// Copy raw BF16 rows from rank-local trunk/slot buffers into existing MTP scratch.
+// slot_hidden is a host array of device pointers; no device metadata is allocated.
+void copy_mtp_hidden_rows(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* final_hidden,
+    int final_hidden_rows,
+    const __nv_bfloat16* const* slot_hidden,
+    int num_slots,
+    const int32_t* sources,
+    int total_rows,
+    int D,
+    cudaStream_t stream);
+
 // Two-stage PCA Draft LM Head (cuts MTP draft LM head traffic from 1.61 GB -> 0.023 GB per step!)
 // Stage 1: h[3072] -> h_r[rank] = h @ V_r^T -> approx_scores[V] = U_r_fp8 @ h_r -> top-K_short vocab IDs
 // Stage 2: exact dot product on ONLY those K_short rows of full lm_head ->

@@ -12443,7 +12443,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
     const uint32_t* pt = st.smqa_page_table;
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr) || worker_mm_slice_bcast;
     // All 4 ranks already hold identical scratch_.final_hidden after forward_trunk -> skip 44-88 MiB broadcast!
-    const bool skip_bcast_h = (d_prev_hidden == scratch_.final_hidden);
+    const bool skip_bcast_h = tp_mtp_hidden_broadcast_skipped(d_prev_hidden, scratch_.final_hidden);
 
     // Round 22 Bet 1: Row-parallel MTP cache fill on FITQ2 TP=4 (all MTP weights are replicated across all 4 ranks).
     // Rank 0 decides and propagates bit 4 in hdr.d so workers never diverge even if env var is unset.
@@ -12465,7 +12465,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
         hdr.a  = slot_idx;
         hdr.b  = T;
         hdr.c  = mtp_start_pos;
-        hdr.d  = (has_mm ? 1 : 0) | (skip_bcast_h ? 2 : 0) | (row_par ? 4 : 0);
+        hdr.d  = tp_mtp_cache_only_flags(has_mm, skip_bcast_h, row_par);
         tp_.send_cmd(hdr);
         if (!has_mm) {
             tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(T), main_stream_);
@@ -12628,16 +12628,20 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     const SpecLane* lanes,
     int num_lanes,
     int total_rows,
-    bool allow_graph)
+    bool allow_graph,
+    const int* host_token_ids,
+    const int32_t* hidden_sources)
 {
     if (num_lanes <= 0 || total_rows <= 0) return;
+    const bool local_inputs = (host_token_ids != nullptr) && (hidden_sources != nullptr);
+    if (local_inputs && total_rows > scratch_.max_win_slots) std::abort();
 
     int max_rows = 0;
     for (int l = 0; l < num_lanes; ++l) {
         if (lanes[l].rows > max_rows) max_rows = lanes[l].rows;
     }
 
-    const bool can_graph = allow_graph && mtp_cache_only_graph_enabled_ &&
+    const bool can_graph = tp_mtp_catchup_graph_allowed(allow_graph, local_inputs) && mtp_cache_only_graph_enabled_ &&
         (d_token_ids == scratch_.d_tokens) &&
         (d_prev_hidden == scratch_.mtp_prev_h) &&
         (num_lanes >= 1 && num_lanes <= SmqaLaneBatch::MAX_LANES) &&
@@ -12714,25 +12718,61 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
     const int smqa_q_d = cfg.local_attn_q_dim(weights_.rt.tp_world);
 
     if (tp_.active() && tp_.is_master()) {
-        std::vector<TpLaneWire> wlanes(num_lanes);
-        for (int l = 0; l < num_lanes; ++l) {
-            wlanes[l] = TpLaneWire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
-        }
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::FORWARD_MTP_CACHE_LANES);
         hdr.a  = num_lanes;
         hdr.b  = total_rows;
-        hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
-        tp_.send_cmd(hdr, wlanes.data());
+        if (local_inputs) {
+            const size_t lane_bytes = static_cast<size_t>(num_lanes) * sizeof(TpLaneWire);
+            std::vector<uint8_t> payload(tp_mtp_catchup_payload_bytes(num_lanes, total_rows, true));
+            for (int l = 0; l < num_lanes; ++l) {
+                const TpLaneWire wire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
+                std::memcpy(payload.data() + static_cast<size_t>(l) * sizeof(TpLaneWire), &wire, sizeof(wire));
+            }
+            for (int i = 0; i < total_rows; ++i) {
+                const TpMtpCatchupRowWire row{host_token_ids[i], hidden_sources[i]};
+                std::memcpy(payload.data() + lane_bytes + static_cast<size_t>(i) * sizeof(TpMtpCatchupRowWire),
+                            &row, sizeof(row));
+            }
+            hdr.d = TP_MTP_CACHE_LANES_LOCAL_H;
+            hdr.payload_bytes = static_cast<uint32_t>(payload.size());
+            tp_.send_cmd(hdr, payload.data());
+        } else {
+            std::vector<TpLaneWire> wlanes(num_lanes);
+            for (int l = 0; l < num_lanes; ++l) {
+                wlanes[l] = TpLaneWire{lanes[l].slot_id, lanes[l].row0, lanes[l].rows, lanes[l].start_pos};
+            }
+            hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
+            tp_.send_cmd(hdr, wlanes.data());
+        }
     }
-    if (tp_.active()) {
+    if (tp_.active() && !local_inputs) {
         tp_.broadcast_i32(const_cast<int*>(d_token_ids), static_cast<size_t>(total_rows), main_stream_);
         tp_.broadcast_bf16(const_cast<__nv_bfloat16*>(d_prev_hidden), static_cast<size_t>(total_rows) * cfg.dim, main_stream_);
     }
 
-    launch_embed_wide_init(d_token_ids, weights_.tok_embeddings, scratch_.mtp_embed,
+    const int* tokens = d_token_ids;
+    const __nv_bfloat16* prev_h = d_prev_hidden;
+    if (local_inputs) {
+        tokens = scratch_.d_tokens;
+        prev_h = scratch_.mtp_prev_h;
+        if (!tp_.is_master()) {
+            // Unlike the previous shared scratch_.h_pin_acc staging, ring-owned staging
+            // prevents later shared-staging reuse from overwriting this queued H2D.
+            upload_ring_.upload(scratch_.d_tokens, host_token_ids,
+                                static_cast<size_t>(total_rows) * sizeof(int), main_stream_);
+            std::vector<const __nv_bfloat16*> slot_hidden;
+            slot_hidden.reserve(slots_.size());
+            for (const auto& st : slots_) slot_hidden.push_back(st.d_mtp_hidden);
+            copy_mtp_hidden_rows(scratch_.mtp_prev_h, scratch_.final_hidden, weights_.rt.max_batch_tokens,
+                                 slot_hidden.data(), static_cast<int>(slots_.size()), hidden_sources,
+                                 total_rows, cfg.dim, main_stream_);
+        }
+    }
+
+    launch_embed_wide_init(tokens, weights_.tok_embeddings, scratch_.mtp_embed,
                            total_rows, cfg.dim, 1, main_stream_);
-    launch_mtp_concat_norms(scratch_.mtp_embed, d_prev_hidden, mtp.norm_e, mtp.norm_h,
+    launch_mtp_concat_norms(scratch_.mtp_embed, prev_h, mtp.norm_e, mtp.norm_h,
                             scratch_.mtp_concat, total_rows, cfg.dim, cfg.norm_eps, main_stream_);
     const int tp_w = weights_.rt.tp_world;
     const bool shard_cu_mtp = enable_sharded_mtp_linear_ && tp_.rdma_active() &&
@@ -19194,6 +19234,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<bool> lane_stopped(B, false);
         std::vector<SpecLane> catchup_lanes;
         std::vector<int> h_catchup_toks;
+        std::vector<int32_t> h_catchup_src;
+        static const bool env_mtp_catchup_nobcast =
+            tp_mtp_catchup_nobcast_enabled(std::getenv("NC_MTP_CATCHUP_NOBCAST"));
+        bool catchup_local = tp_mtp_catchup_local_requested(
+            tp_.active(), tp_.is_master(), env_mtp_cache_only, env_mtp_catchup_nobcast);
         int total_catchup_rows = 0;
         int total_newly_emitted = 0;
 
@@ -19408,6 +19453,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + (j - j0)) * D,
                             src_h, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
                         h_catchup_toks.push_back(verify_window[b][j]);
+                        if (catchup_local) {
+                            const int32_t src = tp_mtp_catchup_hidden_source(j, s, r0);
+                            if (!tp_mtp_catchup_slot_source_usable(
+                                    src, st.mtp_hidden_synced, st.d_mtp_hidden != nullptr)) {
+                                catchup_local = false;
+                            }
+                            h_catchup_src.push_back(src);
+                        }
                     }
                     total_catchup_rows += n_cu;
                 }
@@ -19417,8 +19470,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         generation_tokens_total_.fetch_add(static_cast<uint64_t>(total_newly_emitted), std::memory_order_relaxed);
 
+        bool catchup_done = false;
+        if (catchup_local && total_catchup_rows > 0 && total_catchup_rows <= scratch_.max_win_slots &&
+            h_catchup_src.size() == static_cast<size_t>(total_catchup_rows)) {
+            // Workers reconstruct old slot rows before COMMIT_GDP replaces them. Rank 0 already
+            // filled d_tokens and mtp_prev_h above; all TP ranks then run the same cache-only math.
+            upload_ring_.upload(scratch_.d_tokens, h_catchup_toks.data(),
+                                static_cast<size_t>(total_catchup_rows) * sizeof(int32_t), main_stream_);
+            forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h,
+                                         catchup_lanes.data(), static_cast<int>(catchup_lanes.size()),
+                                         total_catchup_rows, false,
+                                         h_catchup_toks.data(), h_catchup_src.data());
+            catchup_done = true;
+        }
+
+        // The legacy catch-up below reuses final_hidden on workers, so its COMMIT_GDP stays first.
         // Send ONE batched COMMIT_GDP + worker-resident d_mtp_hidden sync TCP command for all B lanes!
-        // Runs strictly BEFORE forward_mtp_cache_only_lanes (which reuses scratch_.final_hidden on workers).
         if (tp_.active() && tp_.is_master()) {
             int32_t triplets[96]; // (slot_id, gdp_commit_idx or -1, final_hidden_row)
             for (int b = 0; b < B; ++b) {
@@ -19436,7 +19503,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // Execute ONE single batched MTP KV catch-up pass across ALL lanes that need it!
         // Round 2 Step 2.2: Cache-only MTP skips Q[0..4095], DSA scoring, SMQA attn, wo, shared & routed MoE!
-        if (total_catchup_rows > 0) {
+        if (total_catchup_rows > 0 && !catchup_done) {
             upload_ring_.upload(scratch_.d_tokens, h_catchup_toks.data(),
                                 static_cast<size_t>(total_catchup_rows) * sizeof(int32_t), main_stream_);
             if (env_mtp_cache_only) {
@@ -19709,9 +19776,9 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 int s = hdr.a;
                 int T = hdr.b;
                 int mtp_pos = hdr.c;
-                bool has_mm = (hdr.d & 1) != 0;
-                bool skip_bcast_h = (hdr.d & 2) != 0;
-                bool row_par = (hdr.d & 4) != 0;
+                bool has_mm = tp_mtp_cache_only_flag(hdr.d, TP_MTP_CACHE_ONLY_HAS_MM);
+                bool skip_bcast_h = tp_mtp_cache_only_flag(hdr.d, TP_MTP_CACHE_ONLY_SKIP_H);
+                bool row_par = tp_mtp_cache_only_flag(hdr.d, TP_MTP_CACHE_ONLY_ROW_PAR);
                 const int* tok_ptr = nullptr;
                 bool worker_mm_sliced = false;
                 if (has_mm) {
@@ -19746,13 +19813,35 @@ void NemoChonkEngine::run_tp_worker_loop() {
             case TpOp::FORWARD_MTP_CACHE_LANES: {
                 int num_lanes = hdr.a;
                 int total_rows = hdr.b;
+                const bool local_h = tp_mtp_cache_lanes_local_h(hdr.d);
+                if (!tp_mtp_catchup_payload_size_valid(payload.size(), num_lanes, total_rows, local_h)) {
+                    std::abort();
+                }
                 lanes.resize(num_lanes);
                 const auto* wl = reinterpret_cast<const TpLaneWire*>(payload.data());
                 for (int l = 0; l < num_lanes; ++l) {
                     lanes[l] = SpecLane{wl[l].slot_id, wl[l].row0, wl[l].rows, wl[l].start_pos};
                 }
-                forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.final_hidden,
-                                             lanes.data(), num_lanes, total_rows, false);
+                if (local_h) {
+                    const size_t lane_bytes = static_cast<size_t>(num_lanes) * sizeof(TpLaneWire);
+                    const auto* rows = reinterpret_cast<const TpMtpCatchupRowWire*>(payload.data() + lane_bytes);
+                    std::vector<int> tokens(total_rows);
+                    std::vector<int32_t> sources(total_rows);
+                    for (int i = 0; i < total_rows; ++i) {
+                        tokens[i] = rows[i].token_id;
+                        sources[i] = rows[i].hidden_source;
+                        if (!tp_mtp_catchup_source_valid(sources[i], weights_.rt.max_batch_tokens,
+                                                        static_cast<int>(slots_.size()))) {
+                            std::abort();
+                        }
+                    }
+                    forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.mtp_prev_h,
+                                                 lanes.data(), num_lanes, total_rows, false,
+                                                 tokens.data(), sources.data());
+                } else {
+                    forward_mtp_cache_only_lanes(scratch_.d_tokens, scratch_.final_hidden,
+                                                 lanes.data(), num_lanes, total_rows, false);
+                }
                 break;
             }
             case TpOp::RUN_LM_HEAD: {

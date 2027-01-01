@@ -730,6 +730,36 @@ void launch_mtp_concat_norms(
         embeds, hidden, norm_e, norm_h, out_concat, T, D, eps);
 }
 
+// Copy each requested BF16 row from the trunk or slot buffer into contiguous scratch.
+void copy_mtp_hidden_rows(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* final_hidden,
+    int final_hidden_rows,
+    const __nv_bfloat16* const* slot_hidden,
+    int num_slots,
+    const int32_t* sources,
+    int total_rows,
+    int D,
+    cudaStream_t stream)
+{
+    if (total_rows <= 0) return;
+    const size_t row_bytes = static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+    for (int i = 0; i < total_rows; ++i) {
+        const int32_t source = sources[i];
+        const __nv_bfloat16* src = nullptr;
+        if (source >= 0 && source < final_hidden_rows) {
+            src = final_hidden + static_cast<size_t>(source) * D;
+        } else if (source < 0 && slot_hidden != nullptr) {
+            const int64_t slot = -static_cast<int64_t>(source) - 1;
+            if (slot < num_slots) src = slot_hidden[slot];
+        }
+        if (src == nullptr) NC_CUDA_CHECK(cudaErrorInvalidValue);
+        NC_CUDA_CHECK(cudaMemcpyAsync(
+            dst + static_cast<size_t>(i) * D, src, row_bytes,
+            cudaMemcpyDeviceToDevice, stream));
+    }
+}
+
 void launch_pca_draft_lm_head(
     const __nv_bfloat16* h,
     const PcaDraftHead& pca,
