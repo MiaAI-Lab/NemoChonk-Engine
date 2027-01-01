@@ -308,8 +308,12 @@ show_status() {
   done
 
   # HTTP frontend (setsid+pidfile first; systemd user unit fallback)
-  if [[ -f "${RUN_DIR}/http.pid" ]] && kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
-    echo "http      : active (PID $(cat "${RUN_DIR}/http.pid"))"
+  local hpid=""
+  if [[ -f "${RUN_DIR}/http.pid" ]]; then
+    hpid="$(tr -d '[:space:]' < "${RUN_DIR}/http.pid")"
+  fi
+  if [[ "${hpid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${hpid}" 2>/dev/null && tp4_verify_http_pid "${hpid}" 2>/dev/null; then
+    echo "http      : active (PID ${hpid})"
   elif command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]] && systemctl --user is-active --quiet "${HTTP_UNIT_NAME}" 2>/dev/null; then
     st="$(systemctl --user is-active "${HTTP_UNIT_NAME}" 2>/dev/null || true)"
     echo "http      : ${HTTP_UNIT_NAME} (${st:-active})"
@@ -596,9 +600,12 @@ Tip: run './start-flash-tp4.sh nfs-setup' to set up & verify spark5->spark6..8 N
   fi
 fi
 
-# 3. Stop any previous TP=4 run cleanly
+# 3. Stop any previous TP=4 run cleanly, then fail fast if HTTP endpoint is still occupied
 archive_previous_logs
-NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null 2>&1 || true
+if ! NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null; then
+  warn "stop-flash-tp4.sh returned non-zero during pre-start cleanup."
+fi
+tp4_probe_http_bind
 
 # 4. Probe workers, discover ConnectX-7 RoCE fabric, check RAM
 tp4_probe_workers
@@ -686,6 +693,7 @@ if [[ ! -S "${SOCK_PATH}" ]]; then
 fi
 
 # 9. Launch OpenAI HTTP server on spark5
+tp4_probe_http_bind
 log "Launching OpenAI HTTP server on http://${HOST}:${PORT}..."
 if [[ "${USE_SYSTEMD}" == "1" ]]; then
   HTTP_ENV_ARGS=()

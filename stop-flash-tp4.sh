@@ -38,13 +38,24 @@ fi
 if [[ -f "${RUN_DIR}/http.pid" ]]; then
   pid="$(tr -d '[:space:]' < "${RUN_DIR}/http.pid")"
   if [[ "${pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${pid}" 2>/dev/null; then
-    log "Stopping HTTP server (PID ${pid})..."
-    kill "${pid}" 2>/dev/null || true
-    for _ in $(seq 1 15); do
-      kill -0 "${pid}" 2>/dev/null || break
-      sleep 1
-    done
-    kill -0 "${pid}" 2>/dev/null && kill -9 "${pid}" 2>/dev/null || true
+    if tp4_verify_http_pid "${pid}"; then
+      log "Stopping HTTP server (PID ${pid})..."
+      kill "${pid}" 2>/dev/null || true
+      for _ in $(seq 1 15); do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "${pid}" 2>/dev/null; then
+        pgid="$(ps -o pgid= -p "${pid}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "${pgid}" == "${pid}" ]]; then
+          kill -9 -- "-${pid}" 2>/dev/null || kill -9 "${pid}" 2>/dev/null || true
+        else
+          kill -9 "${pid}" 2>/dev/null || true
+        fi
+      fi
+    else
+      warn "Ignoring stale/unmatched PID ${pid} in ${RUN_DIR}/http.pid (does not match ${ROOT}/server/http_server.py for ${HOST}:${PORT} / ${SOCK_PATH}); refusing to signal."
+    fi
   fi
   rm -f "${RUN_DIR}/http.pid"
 fi

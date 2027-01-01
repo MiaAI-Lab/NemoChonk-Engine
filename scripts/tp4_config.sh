@@ -415,3 +415,24 @@ tp4_check_frontend_deps() {
     warn "Cannot import opencv (cv2) in ${PY_BIN}; multimodal image requests may fail. Run ./scripts/setup_wsl.sh on the head node."
   fi
 }
+
+tp4_verify_http_pid() {
+  local pid="$1"
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  "${PY_BIN}" "${ROOT}/scripts/tp4_http_guard.py" verify-pid \
+    --pid "${pid}" \
+    --script "${ROOT}/server/http_server.py" \
+    --socket "${SOCK_PATH}" \
+    --host "${HOST}" \
+    --port "${PORT}" \
+    --quiet
+}
+
+tp4_probe_http_bind() {
+  local err=""
+  if ! err="$("${PY_BIN}" "${ROOT}/scripts/tp4_http_guard.py" probe-bind \
+      --host "${HOST}" \
+      --port "${PORT}" 2>&1)"; then
+    die "${err:-HTTP endpoint ${HOST}:${PORT} is already in use.}"
+  fi
+}
