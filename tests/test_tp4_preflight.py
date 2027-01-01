@@ -351,5 +351,81 @@ class LauncherPreflightWiringTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+# Stands in for start-flash-tp4.sh: resolves the config the same way and prints the result.
+RESOLVE_STUB = '''#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+source "${ROOT}/scripts/tp4_config.sh"
+for k in FITQ TP MAX_SEQ_LEN MAX_SLOTS MAX_BATCH HTTP_WORKERS MEM_NEED_GIB; do echo "${k}=${!k}"; done
+# The engine containers read these from the environment, so they must be exported.
+for k in NC_KV_POOL_PAGES NC_SPARK_MEM_RESERVE_GIB NC_FITQ2_TP2_VISION_RANK1; do echo "${k}=$(printenv "${k}")"; done
+'''
+
+FITQ_DEFAULTS = {
+    "start-flash-fitq-tp2.sh": {
+        "FITQ": "1", "TP": "2", "MAX_SEQ_LEN": "1048576", "MAX_SLOTS": "4", "MAX_BATCH": "16384",
+        "HTTP_WORKERS": "2", "MEM_NEED_GIB": "92", "NC_KV_POOL_PAGES": "6400",
+        "NC_SPARK_MEM_RESERVE_GIB": "5", "NC_FITQ2_TP2_VISION_RANK1": "1",
+    },
+    "start-flash-fitq-tp4.sh": {
+        "FITQ": "1", "TP": "4", "MAX_SEQ_LEN": "1048576", "MAX_SLOTS": "16", "MAX_BATCH": "10240",
+        "HTTP_WORKERS": "2", "MEM_NEED_GIB": "92", "NC_KV_POOL_PAGES": "23296",
+        "NC_SPARK_MEM_RESERVE_GIB": "7", "NC_FITQ2_TP2_VISION_RANK1": "1",
+    },
+}
+
+CUSTOM = {
+    "MAX_SEQ_LEN": "524288", "MAX_SLOTS": "8", "MAX_BATCH": "8192", "HTTP_WORKERS": "3", "MEM_NEED_GIB": "90",
+    "NC_KV_POOL_PAGES": "5120", "NC_SPARK_MEM_RESERVE_GIB": "6", "NC_FITQ2_TP2_VISION_RANK1": "0",
+}
+
+
+@unittest.skipIf(BASH is None, "Bash 4+ is required for these tests")
+class FitqLauncherPrecedenceTest(unittest.TestCase):
+    """exported env > scripts/local.sh > .env > launcher defaults."""
+
+    def _resolve(self, launcher, local=None, dotenv=None, extra_env=None):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fixture = make_fixture(tmp, RESOLVE_STUB)
+            (fixture / "start-flash-tp4.sh").chmod(0o755)
+            shutil.copyfile(ROOT / launcher, fixture / launcher)
+            for path, values in ((fixture / "scripts" / "local.sh", local), (fixture / ".env", dotenv)):
+                if values:
+                    path.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+            env = make_env(tmp, tmp / "python-stub")
+            for key in ("NC_NO_LOCAL", "QUANT", "DERISKED", "NANO_TP2", *FITQ_DEFAULTS[launcher]):
+                env.pop(key, None)
+            env["PATH"] = f"{Path(BASH).parent}:{env['PATH']}"
+            env.update(extra_env or {})
+            proc = subprocess.run(
+                [BASH, str(fixture / launcher)], env=env, cwd=str(tmp), capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return dict(line.split("=", 1) for line in proc.stdout.splitlines())
+
+    def test_defaults(self):
+        for launcher, want in FITQ_DEFAULTS.items():
+            with self.subTest(launcher=launcher):
+                self.assertEqual(self._resolve(launcher), want)
+
+    def test_local_sh_beats_defaults(self):
+        for launcher, defaults in FITQ_DEFAULTS.items():
+            with self.subTest(launcher=launcher):
+                self.assertEqual(self._resolve(launcher, local=CUSTOM), {**defaults, **CUSTOM})
+
+    def test_dotenv_beats_defaults(self):
+        for launcher, defaults in FITQ_DEFAULTS.items():
+            with self.subTest(launcher=launcher):
+                self.assertEqual(self._resolve(launcher, dotenv=CUSTOM), {**defaults, **CUSTOM})
+
+    def test_exported_env_beats_local_sh(self):
+        exported = {"MAX_SEQ_LEN": "262144", "NC_KV_POOL_PAGES": "4096"}
+        for launcher, defaults in FITQ_DEFAULTS.items():
+            with self.subTest(launcher=launcher):
+                got = self._resolve(launcher, local=CUSTOM, extra_env=exported)
+                self.assertEqual(got, {**defaults, **CUSTOM, **exported})
+
+
 if __name__ == "__main__":
     unittest.main()
