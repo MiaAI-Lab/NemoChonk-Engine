@@ -39,6 +39,10 @@ enum class TpOp : uint32_t {
     RUN_FUSED_SPEC_FLASH   = 21,
     RUN_FUSED_MULTI_SPEC_FLASH = 22,
     VISION_ENCODE          = 23,
+    NVME_PREFIX_CHECK      = 24,
+    NVME_PREFIX_LOAD       = 25,
+    NVME_PREFIX_SAVE       = 26,
+    NVME_PREFIX_STORE      = 27, // c = nvme_prefix::RankOp
     SHUTDOWN               = 99
 };
 
