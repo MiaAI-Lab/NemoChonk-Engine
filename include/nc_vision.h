@@ -4,11 +4,14 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "nc_types.h"
 
 namespace nc {
+
+class VisionLayerStream; // NC_VISION_STREAM=1: encoder layers read from the checkpoint per image (src/vision_stream.cpp)
 
 // Exact Pixtral Vision Encoder configuration from params.json
 struct VisionConfig {
@@ -53,6 +56,10 @@ struct VisionWeights {
     LinearWeight patch_merger;          // [2048, 8192] BF16
     LinearWeight adapter_w_in;          // [3072, 2048] BF16
     LinearWeight adapter_w_out;         // [3072, 3072] BF16
+
+    // Set only with NC_VISION_STREAM=1 and a complete BF16 layer layout. Then `layers` holds no
+    // weights and the encoder takes each layer from the stream (two device slots).
+    std::shared_ptr<VisionLayerStream> layer_stream;
 };
 
 // Encoded image descriptor passed into engine prefill
@@ -137,7 +144,8 @@ void launch_embed_wide_init_mm(
     cudaStream_t stream);
 
 // Run full Pixtral ViT + pre_mm_norm + PatchMerger + VisionLanguageAdapter for 1 image -> [N_merged, 3072]
-void run_pixtral_vision_encode(
+// Returns false if a streamed encoder layer could not be loaded (NC_VISION_STREAM=1); d_out_embeds is not valid then.
+bool run_pixtral_vision_encode(
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
     const ImageInput& img,
@@ -156,9 +164,12 @@ struct VisionEncodeCursor {
     int N_m          = 0;
     int layer_idx    = 0;
     int sub_stage    = 0; // 0=init, 1=attn(qkv+rope+flash), 2=wo+mlp_h0(or full), 3=mlp_h1, 4=finalize
+    bool failed      = false; // streamed layers only: the image cannot be encoded (finished is set too)
+    uint64_t stream_pass = 0; // streamed layers only: pass id from the layer stream
 };
 
-// Advance one sublayer quantum of Pixtral Vision encoding; returns true when the image is completely encoded!
+// Advance one sublayer quantum of Pixtral Vision encoding; returns true when the image is completely encoded
+// or has failed (cur.failed, streamed layers only; the output is not valid then).
 bool step_pixtral_vision_encode(
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
@@ -166,5 +177,27 @@ bool step_pixtral_vision_encode(
     __nv_bfloat16* d_out_embeds,
     VisionEncodeCursor& cur,
     cudaStream_t stream);
+
+// Streamed encoder layers (src/vision_stream.cpp). Each call prints the reason when it fails.
+struct VisionStreamReport {
+    bool     active              = false;
+    int      layers              = 0;
+    uint64_t layer_bytes         = 0; // BF16 bytes of all streamed layers (what is not resident)
+    uint64_t device_bytes        = 0; // two device layer slots
+    uint64_t pinned_bytes        = 0; // four pinned staging buffers (host memory)
+    uint64_t passes              = 0;
+    uint64_t abandoned           = 0;
+    uint64_t layers_loaded       = 0;
+    uint64_t bytes_read          = 0;
+    uint64_t read_failures       = 0;
+    uint64_t acquire_wait_us     = 0;
+    uint64_t max_acquire_wait_us = 0;
+};
+bool vision_stream_begin(VisionLayerStream& vs, cudaStream_t stream, uint64_t& pass);
+// acquire = true: first use of `layer` in this pass (orders `stream` after its copies); false: later stages.
+bool vision_stream_layer(VisionLayerStream& vs, int layer, cudaStream_t stream, uint64_t pass, bool acquire,
+                         VisionLayerWeights& out);
+bool vision_stream_release(VisionLayerStream& vs, int layer, cudaStream_t stream, uint64_t pass);
+VisionStreamReport vision_stream_report(const VisionLayerStream& vs);
 
 } // namespace nc

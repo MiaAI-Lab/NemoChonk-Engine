@@ -972,6 +972,14 @@ bool step_pixtral_vision_encode(
     const auto& vc = vw.cfg;
     const int D  = vc.hidden_size;       // 2048
     const int FF = vc.intermediate_size; // 6144
+    // NC_VISION_STREAM=1: layer weights come from the stream's slots; any stream failure ends the image as failed
+    VisionLayerStream* const vs = vw.layer_stream.get();
+    VisionLayerWeights streamed_layer;
+    const auto stream_failed = [&cur]() {
+        cur.failed = true;
+        cur.finished = true;
+        return true;
+    };
 
     if (!cur.initialized) {
         cur.H_p = img.height / vc.patch_size;
@@ -985,6 +993,7 @@ bool step_pixtral_vision_encode(
             cur.finished = true;
             return true;
         }
+        if (vs != nullptr && !vision_stream_begin(*vs, stream, cur.stream_pass)) return stream_failed();
         ensure_vision_arena(img.rgb_chw.size(), cur.N_p, cur.N_m, vc);
     }
 
@@ -1022,7 +1031,10 @@ bool step_pixtral_vision_encode(
 
     if (cur.sub_stage == 1) {
         // Stage 1: Self-Attention (attn_norm + wqkv + 2D RoPE + tiled FlashAttention) (~25 ms @ 1540px)
-        const auto& layer = vw.layers[cur.layer_idx];
+        if (vs != nullptr && !vision_stream_layer(*vs, cur.layer_idx, stream, cur.stream_pass, true, streamed_layer)) {
+            return stream_failed();
+        }
+        const auto& layer = (vs != nullptr) ? streamed_layer : vw.layers[cur.layer_idx];
         launch_rmsnorm(d_x, layer.attn_norm, d_norm, N_p, D, vc.norm_eps, stream);
         if (layer.wq.data != nullptr) {
             // Separate FITQ2 projections (distinct sign_in per wq/wk/wv); reuse d_w13 (12288*N_p >= 3*2048*N_p) as scratch!
@@ -1044,7 +1056,10 @@ bool step_pixtral_vision_encode(
 
     if (cur.sub_stage == 2) {
         // Stage 2: wo + res_add + ffn_norm + SwiGLU MLP [0, mid_p) (~22 ms @ 1540px, ~18 ms @ 1024px)
-        const auto& layer = vw.layers[cur.layer_idx];
+        if (vs != nullptr && !vision_stream_layer(*vs, cur.layer_idx, stream, cur.stream_pass, false, streamed_layer)) {
+            return stream_failed();
+        }
+        const auto& layer = (vs != nullptr) ? streamed_layer : vw.layers[cur.layer_idx];
         launch_linear(lt_handle, d_attn_o, layer.wo, d_r, nullptr, 0, N_p, false, stream);
         launch_vision_residual_add(d_x, d_r, static_cast<int64_t>(N_p) * D, stream);
         launch_rmsnorm(d_x, layer.ffn_norm, d_norm, N_p, D, vc.norm_eps, stream);
@@ -1064,6 +1079,7 @@ bool step_pixtral_vision_encode(
         if (split_mlp && mid_p < N_p) {
             cur.sub_stage = 3;
         } else {
+            if (vs != nullptr && !vision_stream_release(*vs, cur.layer_idx, stream, cur.stream_pass)) return stream_failed();
             cur.layer_idx++;
             cur.sub_stage = (cur.layer_idx < vc.num_layers) ? 1 : 4;
         }
@@ -1072,7 +1088,10 @@ bool step_pixtral_vision_encode(
 
     if (cur.sub_stage == 3) {
         // Stage 3: SwiGLU MLP [mid_p, N_p) (~18 ms @ 1540px)
-        const auto& layer = vw.layers[cur.layer_idx];
+        if (vs != nullptr && !vision_stream_layer(*vs, cur.layer_idx, stream, cur.stream_pass, false, streamed_layer)) {
+            return stream_failed();
+        }
+        const auto& layer = (vs != nullptr) ? streamed_layer : vw.layers[cur.layer_idx];
         const int rem_p = N_p - mid_p;
         const size_t off_d   = static_cast<size_t>(mid_p) * D;
         const size_t off_w13 = static_cast<size_t>(mid_p) * (2 * FF);
@@ -1088,6 +1107,7 @@ bool step_pixtral_vision_encode(
         launch_linear(lt_handle, d_ff + off_ff, layer.w2, d_r + off_d, nullptr, 0, rem_p, false, stream);
         launch_vision_residual_add(d_x + off_d, d_r + off_d, static_cast<int64_t>(rem_p) * D, stream);
 
+        if (vs != nullptr && !vision_stream_release(*vs, cur.layer_idx, stream, cur.stream_pass)) return stream_failed();
         cur.layer_idx++;
         cur.sub_stage = (cur.layer_idx < vc.num_layers) ? 1 : 4;
         return false;
@@ -1104,7 +1124,7 @@ bool step_pixtral_vision_encode(
     return true;
 }
 
-void run_pixtral_vision_encode(
+bool run_pixtral_vision_encode(
     cublasLtHandle_t lt_handle,
     const VisionWeights& vw,
     const ImageInput& img,
@@ -1113,6 +1133,7 @@ void run_pixtral_vision_encode(
 {
     VisionEncodeCursor cur{};
     while (!step_pixtral_vision_encode(lt_handle, vw, img, d_out_embeds, cur, stream)) {}
+    return !cur.failed;
 }
 
 } // namespace nc

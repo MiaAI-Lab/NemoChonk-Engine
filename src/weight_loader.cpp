@@ -1,6 +1,7 @@
 #include "nc_weights.h"
 #include "nc_kernels.cuh"
 #include "nc_vision.h"
+#include "nc_vision_stream.h"
 #include "nc_weight_overlay.h"
 
 #include <algorithm>
@@ -434,6 +435,12 @@ public:
         return static_cast<const uint8_t*>(sh.base) + sh.data_start + tv.data_off;
     }
 
+    // For reading tensors with pread instead of the mapping (NC_VISION_STREAM=1)
+    int file_count() const { return static_cast<int>(shards_.size()); }
+    int file_fd(int i) const { return shards_[i].fd; }
+    uint64_t file_length(int i) const { return shards_[i].length; }
+    uint64_t file_offset(const TensorView& tv) const { return shards_[tv.shard_idx].data_start + tv.data_off; }
+
     void evict_pages_now() {
         for (auto& sh : shards_) {
             if (sh.base) madvise(sh.base, sh.length, MADV_DONTNEED);
@@ -596,6 +603,43 @@ private:
     std::vector<MappedShard> shards_;
     std::unordered_map<std::string, TensorView> tensors_;
 };
+
+// NC_VISION_STREAM=1: keep the BF16 encoder layers in the checkpoint and read them per image into two
+// device slots. Returns false (and the resident loader uploads the layers as before) if the layout is
+// not complete plain BF16 or the setup fails; nothing of the stream stays behind then.
+bool setup_streamed_vision_layers(const SafetensorsArchive& arc, ModelWeights& w, VisionWeights& vw,
+                                  bool drop_page_cache) {
+    const auto lookup = [&arc](const std::string& name) {
+        vstream::TensorMeta m;
+        const TensorView* tv = arc.find(name);
+        if (tv == nullptr) return m;
+        m.found       = true;
+        m.dtype       = tv->dtype;
+        m.shape       = tv->shape;
+        m.data_size   = tv->data_size;
+        m.file        = tv->shard_idx;
+        m.file_offset = arc.file_offset(*tv);
+        m.file_size   = arc.file_length(tv->shard_idx);
+        return m;
+    };
+    std::vector<int> fds(static_cast<size_t>(arc.file_count()), -1);
+    for (int i = 0; i < arc.file_count(); ++i) fds[static_cast<size_t>(i)] = arc.file_fd(i);
+    std::string why;
+    std::shared_ptr<VisionLayerStream> vs = create_vision_layer_stream(
+        vw.cfg.num_layers, vw.cfg.hidden_size, vw.cfg.intermediate_size, lookup, fds, drop_page_cache, why);
+    if (!vs) {
+        std::printf("[loader] NC_VISION_STREAM=1: %s; the encoder layers stay resident.\n", why.c_str());
+        return false;
+    }
+    const VisionStreamReport r = vision_stream_report(*vs);
+    w.total_gpu_bytes += r.device_bytes; // own slots; not in device_allocs
+    vw.layer_stream = std::move(vs);
+    std::printf("[loader] NC_VISION_STREAM=1: %d encoder layers (%.2f GiB BF16) are read from the checkpoint per image "
+                "into 2 device slots (%.1f MiB GPU) through %.1f MiB of pinned host buffers.\n",
+                r.layers, r.layer_bytes / (1024.0 * 1024.0 * 1024.0), r.device_bytes / (1024.0 * 1024.0),
+                r.pinned_bytes / (1024.0 * 1024.0));
+    return true;
+}
 
 void* alloc_gpu(ModelWeights& w, size_t bytes) {
     void* ptr = nullptr;
@@ -2264,6 +2308,8 @@ bool load_moe_layer(
 } // namespace
 
 void ModelWeights::free_all() {
+    // Stop the vision layer reader and free its slots before the other weights go away
+    if (vision) vision->layer_stream.reset();
     for (void* p : device_allocs) {
         if (p) cudaFree(p);
     }
@@ -2915,6 +2961,10 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool load_vision_here = ((tp == 2 || tp == 4) && env_tp2_vis_r1) ? (rank == 1) : (rank == 0);
+    static const bool env_vision_stream = []() {
+        const char* e = std::getenv("NC_VISION_STREAM");
+        return e ? (std::atoi(e) != 0) : false;
+    }();
     if (load_vision_here && arc.find("vision_encoder.patch_conv.weight") != nullptr) {
         w.vision = new VisionWeights();
         auto& vw = *w.vision;
@@ -2929,6 +2979,10 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         vw.pre_mm_norm = upload_tensor<__nv_bfloat16>(arc, w, "pre_mm_projector_norm.weight", stream);
         vis_ok = vis_ok && vw.ln_pre && vw.pre_mm_norm;
 
+        if (vis_is_fitq2 && env_vision_stream) {
+            std::printf("[loader] NC_VISION_STREAM=1 needs BF16 encoder layers; this checkpoint stores them as FITQ2, "
+                        "so they stay resident.\n");
+        }
         if (vis_is_fitq2) {
             auto load_vis_lin = [&](const std::string& wname, const std::string& sname, int Nv, int Kv, LinearWeight& dst) -> bool {
                 if (arc.find(wname + ".streams") != nullptr || arc.find(wname + ".q") != nullptr) {
@@ -2966,7 +3020,9 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                 arc, w, {"vision_language_adapter.w_out.weight"}, {},
                 D, D, WeightQuantMode::BF16, vw.adapter_w_out, staging_bf16, staging_qscale, stream);
 
-            for (int li = 0; li < vw.cfg.num_layers && vis_ok; ++li) {
+            const bool vis_streamed = vis_ok && env_vision_stream &&
+                                      setup_streamed_vision_layers(arc, w, vw, rt.evict_page_cache);
+            for (int li = 0; li < vw.cfg.num_layers && vis_ok && !vis_streamed; ++li) {
                 std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
                 auto& vl = vw.layers[li];
                 vl.attn_norm = upload_tensor<__nv_bfloat16>(arc, w, lp + ".attention_norm.weight", stream);
@@ -2990,7 +3046,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         vw.loaded = vis_ok;
         if (vis_ok) {
             std::printf("[loader] Loaded native Pixtral 30-layer Vision Encoder + PatchMerger + Adapter (%s, text_dim=%d).\n",
-                        vis_is_fitq2 ? "FITQ2 fq6, ~1.22 GiB" : "BF16, ~3.15 GiB", D);
+                        vis_is_fitq2 ? "FITQ2 fq6, ~1.22 GiB"
+                                     : (vw.layer_stream ? "BF16, encoder layers streamed" : "BF16, ~3.15 GiB"), D);
         } else {
             std::fprintf(stderr, "[loader] Warning: failed to load Pixtral Vision Encoder weights.\n");
         }

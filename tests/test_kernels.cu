@@ -5,6 +5,8 @@
 #include "nc_shm_ring.h"
 #include "nc_types.h"
 #include "nc_vision.h"
+#include "nc_vision_stream.h"
+#include "vision_stream_alloc_size.h"
 #include "nc_weights.h"
 
 #include <algorithm>
@@ -12,7 +14,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <functional>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <signal.h>
@@ -25,6 +33,7 @@ using namespace nc;
 namespace {
 
 int g_failed = 0;
+int g_skipped = 0;
 
 void check_pass(const char* name, bool ok, double metric, const char* unit = "max_err") {
     if (ok) {
@@ -16930,6 +16939,584 @@ static void test_round34_wave3_kernels(cublasLtHandle_t lt, cudaStream_t stream)
     }
 }
 
+// ----------------------------------------------------------------------------
+// Opt-in: streamed Pixtral encoder layers (NC_VISION_STREAM). Synthetic BF16 checkpoint files with the
+// production layer dimensions; resident vs streamed bitwise parity (several images, split MLP, resumable
+// steps, repeated images, abandoned restart), fail-closed reads and setup, capture refusal, and a
+// memory / encode-latency report. Run alone: ./build/test_kernels --only-vision-stream
+// Optional: NC_VISION_STREAM_TEST_LAYERS (default 4, max 30), NC_VISION_STREAM_TEST_DIR (default /tmp).
+// ----------------------------------------------------------------------------
+namespace {
+
+struct VsRng {
+    uint64_t s;
+    explicit VsRng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ULL + 1) {}
+    float uniform() { // [-1, 1)
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        const uint64_t r = s * 2685821657736338717ULL;
+        return static_cast<float>(static_cast<double>(r >> 40) * (1.0 / 8388608.0)) - 1.0f;
+    }
+};
+
+uint16_t vs_bf16_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// Descriptors of this process that refer to one of `paths` (the CUDA driver may open others meanwhile)
+int vs_fds_to(const std::string (&paths)[2]) {
+    std::string real[2];
+    for (int i = 0; i < 2; ++i) {
+        char buf[PATH_MAX];
+        real[i] = ::realpath(paths[i].c_str(), buf) ? std::string(buf) : paths[i];
+    }
+    int n = 0;
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    while (struct dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char target[PATH_MAX];
+        const std::string link = std::string("/proc/self/fd/") + e->d_name;
+        const ssize_t len = ::readlink(link.c_str(), target, sizeof(target) - 1);
+        if (len <= 0) continue;
+        target[len] = '\0';
+        if (real[0] == target || real[1] == target) ++n;
+    }
+    closedir(d);
+    return n;
+}
+
+size_t vs_free_bytes() {
+    size_t fr = 0, tot = 0;
+    NC_CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    return fr;
+}
+
+double vs_median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+}
+
+void test_vision_stream_gpu(cublasLtHandle_t lt, cudaStream_t stream) {
+    std::printf("\n[Vision Stream] Streamed Pixtral encoder layers vs resident (bitwise), failures, capture, memory, latency\n");
+    const int D = 2048, F = 6144, TD = 3072;
+    int L = 4;
+    if (const char* e = std::getenv("NC_VISION_STREAM_TEST_LAYERS")) L = std::max(1, std::min(30, std::atoi(e)));
+    std::string dir = "/tmp";
+    if (const char* e = std::getenv("NC_VISION_STREAM_TEST_DIR")) {
+        if (*e) dir = e;
+    }
+    const char* env_on = std::getenv("NC_VISION_STREAM");
+    std::printf("  layers=%d at production dims (D=%d, F=%d), files in %s, NC_VISION_STREAM=%s (streams are built directly here)\n",
+                L, D, F, dir.c_str(), env_on ? env_on : "unset");
+    std::printf("  [vision] error lines below are expected from the injected failures\n");
+
+    const size_t free_at_test_start = vs_free_bytes();
+    size_t min_free_at_test = free_at_test_start;
+    auto sample_free = [&]() {
+        const size_t f = vs_free_bytes();
+        min_free_at_test = std::min(min_free_at_test, f);
+        return f;
+    };
+    std::vector<void*> dallocs;
+    auto dalloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&p, bytes));
+        dallocs.push_back(p);
+        sample_free();
+        return p;
+    };
+    VsRng rng(20261231);
+    auto upload_random = [&](size_t elems, float scale, float bias) -> __nv_bfloat16* {
+        std::vector<uint16_t> h(elems);
+        for (auto& v : h) v = vs_bf16_bits(bias + scale * rng.uniform());
+        void* d = dalloc(elems * 2);
+        NC_CUDA_CHECK(cudaMemcpy(d, h.data(), elems * 2, cudaMemcpyHostToDevice));
+        return static_cast<__nv_bfloat16*>(d);
+    };
+    auto lin = [](void* p, int N, int K) {
+        LinearWeight w{};
+        w.data = p;
+        w.N = N;
+        w.K = K;
+        w.mode = WeightQuantMode::BF16;
+        return w;
+    };
+
+    // Non-layer weights, shared by the resident and the streamed VisionWeights
+    VisionWeights vw_res;
+    vw_res.loaded = true;
+    vw_res.cfg.num_layers = L;
+    vw_res.cfg.text_hidden_size = TD;
+    vw_res.patch_conv    = lin(upload_random(2048ULL * 588, 0.02f, 0.0f), 2048, 588);
+    vw_res.ln_pre        = upload_random(2048, 0.05f, 1.0f);
+    vw_res.pre_mm_norm   = upload_random(2048, 0.05f, 1.0f);
+    vw_res.patch_merger  = lin(upload_random(2048ULL * 8192, 0.02f, 0.0f), 2048, 8192);
+    vw_res.adapter_w_in  = lin(upload_random(3072ULL * 2048, 0.02f, 0.0f), 3072, 2048);
+    vw_res.adapter_w_out = lin(upload_random(3072ULL * 3072, 0.02f, 0.0f), 3072, 3072);
+    vw_res.layers.resize(static_cast<size_t>(L));
+
+    // Checkpoint files: even layers in part0, odd layers in part1, odd header and gaps so offsets are unaligned.
+    // The resident copy is stacked exactly like the loader stacks it (wq|wk|wv, w1|w3).
+    const std::string base = dir + "/nc_vision_stream_test_" + std::to_string(static_cast<long>(getpid()));
+    const std::string paths[2] = {base + "_part0.safetensors", base + "_part1.safetensors"};
+    FILE* fps[2] = {std::fopen(paths[0].c_str(), "wb"), std::fopen(paths[1].c_str(), "wb")};
+    if (!fps[0] || !fps[1]) {
+        check_pass("Vision stream: create checkpoint files", false, 0.0, "ok");
+        for (FILE* fp : fps) if (fp) std::fclose(fp);
+        for (const auto& p : paths) ::unlink(p.c_str());
+        for (void* p : dallocs) cudaFree(p);
+        return;
+    }
+    uint64_t file_pos[2] = {0, 0};
+    const std::vector<uint8_t> pad(4100, 0x5A);
+    bool write_ok = true;
+    for (int f = 0; f < 2; ++f) {
+        const size_t hdr = 4093 + static_cast<size_t>(f) * 7;
+        write_ok = write_ok && std::fwrite(pad.data(), 1, hdr, fps[f]) == hdr;
+        file_pos[f] = hdr;
+    }
+    std::map<std::string, vstream::TensorMeta> meta;
+    const auto specs = vstream::layer_tensors(D, F);
+    const size_t free_before_res = vs_free_bytes();
+    uint64_t resident_layer_bytes = 0;
+    for (int li = 0; li < L; ++li) {
+        auto& vl = vw_res.layers[static_cast<size_t>(li)];
+        uint8_t* d_wqkv = static_cast<uint8_t*>(dalloc(3ULL * D * D * 2));
+        uint8_t* d_wo   = static_cast<uint8_t*>(dalloc(1ULL * D * D * 2));
+        uint8_t* d_w13  = static_cast<uint8_t*>(dalloc(2ULL * F * D * 2));
+        uint8_t* d_w2   = static_cast<uint8_t*>(dalloc(1ULL * D * F * 2));
+        uint8_t* d_an   = static_cast<uint8_t*>(dalloc(1ULL * D * 2));
+        uint8_t* d_fn   = static_cast<uint8_t*>(dalloc(1ULL * D * 2));
+        vl.wqkv = lin(d_wqkv, 3 * D, D);
+        vl.wo   = lin(d_wo, D, D);
+        vl.w13  = lin(d_w13, 2 * F, D);
+        vl.w2   = lin(d_w2, D, F);
+        vl.attn_norm = reinterpret_cast<__nv_bfloat16*>(d_an);
+        vl.ffn_norm  = reinterpret_cast<__nv_bfloat16*>(d_fn);
+        uint8_t* dst_of[9] = {d_wqkv, d_wqkv + 1ULL * D * D * 2, d_wqkv + 2ULL * D * D * 2, d_wo,
+                              d_w13, d_w13 + 1ULL * F * D * 2, d_w2, d_an, d_fn};
+        const int f = li & 1;
+        for (size_t t = 0; t < specs.size(); ++t) {
+            const size_t elems = static_cast<size_t>(specs[t].rows * (specs[t].cols ? specs[t].cols : 1));
+            const bool norm = (specs[t].cols == 0);
+            std::vector<uint16_t> h(elems);
+            for (auto& v : h) v = vs_bf16_bits(norm ? 1.0f + 0.05f * rng.uniform() : 0.02f * rng.uniform());
+            NC_CUDA_CHECK(cudaMemcpy(dst_of[t], h.data(), elems * 2, cudaMemcpyHostToDevice));
+            write_ok = write_ok && std::fwrite(pad.data(), 1, 6, fps[f]) == 6;
+            file_pos[f] += 6;
+            vstream::TensorMeta m;
+            m.found = true;
+            m.dtype = "BF16";
+            m.shape = specs[t].cols ? std::vector<int64_t>{static_cast<int64_t>(specs[t].rows), static_cast<int64_t>(specs[t].cols)}
+                                    : std::vector<int64_t>{static_cast<int64_t>(specs[t].rows)};
+            m.data_size = elems * 2;
+            m.file = f;
+            m.file_offset = file_pos[f];
+            write_ok = write_ok && std::fwrite(h.data(), 2, elems, fps[f]) == elems;
+            file_pos[f] += elems * 2;
+            resident_layer_bytes += elems * 2;
+            meta[vstream::layer_prefix(li) + specs[t].suffix] = m;
+        }
+    }
+    const size_t free_after_res = vs_free_bytes();
+    for (FILE* fp : fps) {
+        write_ok = write_ok && std::fflush(fp) == 0 && ::fsync(fileno(fp)) == 0;
+        std::fclose(fp);
+    }
+    for (auto& kv : meta) kv.second.file_size = file_pos[kv.second.file];
+    check_pass("Vision stream: synthetic checkpoint written", write_ok, static_cast<double>(file_pos[0] + file_pos[1]), "bytes");
+
+    const std::function<vstream::TensorMeta(const std::string&)> lookup = [&meta](const std::string& n) {
+        auto it = meta.find(n);
+        return it == meta.end() ? vstream::TensorMeta{} : it->second;
+    };
+    auto open_fds = [&]() {
+        return std::vector<int>{::open(paths[0].c_str(), O_RDONLY | O_CLOEXEC), ::open(paths[1].c_str(), O_RDONLY | O_CLOEXEC)};
+    };
+    // Like SafetensorsArchive::close_all(): the caller closes its descriptors, the stream keeps duplicates
+    auto make_stream = [&](const std::function<vstream::TensorMeta(const std::string&)>& lk, int layers, int hd, int ff,
+                           bool drop_cache, std::string& why) {
+        std::vector<int> fds = open_fds();
+        auto vs = create_vision_layer_stream(layers, hd, ff, lk, fds, drop_cache, why);
+        for (int fd : fds) if (fd >= 0) ::close(fd);
+        sample_free();
+        return vs;
+    };
+
+    auto open_dups = [&]() { return vs_fds_to(paths); };
+    const int fds_baseline = open_dups();
+    std::string why;
+    const size_t free_before_stream = vs_free_bytes();
+    VisionWeights vw_str = vw_res;
+    vw_str.layers.assign(static_cast<size_t>(L), VisionLayerWeights{}); // no resident layer weights
+    vw_str.layer_stream = make_stream(lookup, L, D, F, true, why);
+    const size_t free_after_stream = vs_free_bytes();
+    check_pass("Vision stream: setup on a complete BF16 layout", vw_str.layer_stream != nullptr, 0.0, "ok");
+    if (!vw_str.layer_stream) {
+        std::printf("  setup failed: %s\n", why.c_str());
+        for (const auto& p : paths) ::unlink(p.c_str());
+        for (void* p : dallocs) cudaFree(p);
+        return;
+    }
+    const int files_used = (L >= 2) ? 2 : 1;
+    check_pass("Vision stream: duplicates outlive closed originals", open_dups() == fds_baseline + files_used,
+               static_cast<double>(open_dups() - fds_baseline), "open_dups");
+
+    ImageInput imgs[3];
+    const int hw[3][2] = {{224, 224}, {448, 672}, {1120, 1120}};
+    const char* names[3] = {"224x224", "448x672", "1120x1120"};
+    for (int i = 0; i < 3; ++i) {
+        imgs[i].height = hw[i][0];
+        imgs[i].width  = hw[i][1];
+        imgs[i].rgb_chw.resize(static_cast<size_t>(3) * hw[i][0] * hw[i][1]);
+        for (auto& v : imgs[i].rgb_chw) v = rng.uniform();
+    }
+    auto n_merged = [](const ImageInput& im) { return static_cast<size_t>((im.height / 28) * (im.width / 28)); };
+    const size_t max_out = n_merged(imgs[2]) * TD;
+    __nv_bfloat16* d_out = static_cast<__nv_bfloat16*>(dalloc(max_out * 2));
+    __nv_bfloat16* d_aux = static_cast<__nv_bfloat16*>(dalloc(max_out * 2));
+    auto fetch = [&](const __nv_bfloat16* d, size_t elems) {
+        std::vector<uint16_t> h(elems);
+        NC_CUDA_CHECK(cudaMemcpy(h.data(), d, elems * 2, cudaMemcpyDeviceToHost));
+        return h;
+    };
+    auto sentinel = [&](__nv_bfloat16* d) {
+        NC_CUDA_CHECK(cudaMemsetAsync(d, 0xFF, max_out * 2, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+    auto untouched = [&](const __nv_bfloat16* d, size_t elems) {
+        for (uint16_t v : fetch(d, elems)) if (v != 0xFFFF) return false;
+        return true;
+    };
+    auto diffs = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+        size_t n = (a.size() == b.size()) ? 0 : 1;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) n += (a[i] != b[i]);
+        return n;
+    };
+    auto encode = [&](const VisionWeights& vw, const ImageInput& im, __nv_bfloat16* d, cudaStream_t st) {
+        const bool ok = run_pixtral_vision_encode(lt, vw, im, d, st);
+        NC_CUDA_CHECK(cudaStreamSynchronize(st));
+        sample_free();
+        return ok;
+    };
+
+    // Resident references
+    std::vector<uint16_t> ref[3];
+    for (int i = 0; i < 3; ++i) {
+        sentinel(d_out);
+        encode(vw_res, imgs[i], d_out, stream);
+        ref[i] = fetch(d_out, n_merged(imgs[i]) * TD);
+    }
+
+    // 1. Several images, twice, back to back
+    {
+        size_t nd = 0;
+        bool ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+            for (int i = 0; i < 3; ++i) {
+                sentinel(d_out);
+                ok = encode(vw_str, imgs[i], d_out, stream) && ok;
+                nd += diffs(fetch(d_out, n_merged(imgs[i]) * TD), ref[i]);
+            }
+        }
+        check_pass("Vision stream: 3 sizes x2 (incl. split MLP) == resident", ok && nd == 0, static_cast<double>(nd), "bit_diffs");
+    }
+
+    // 2. Resumable steps with unrelated work and a host sync between quanta (split MLP image)
+    {
+        VisionEncodeCursor cur{};
+        int steps = 0;
+        bool saw_stage3 = false;
+        sentinel(d_out);
+        while (!step_pixtral_vision_encode(lt, vw_str, imgs[2], d_out, cur, stream)) {
+            saw_stage3 = saw_stage3 || (cur.sub_stage == 3);
+            NC_CUDA_CHECK(cudaMemsetAsync(d_aux, steps & 0xFF, max_out * 2, stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            ++steps;
+        }
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const size_t nd = diffs(fetch(d_out, n_merged(imgs[2]) * TD), ref[2]);
+        check_pass("Vision stream: resumable step/yield split MLP == resident",
+                   !cur.failed && saw_stage3 && steps == 1 + 3 * L && nd == 0, static_cast<double>(nd), "bit_diffs");
+    }
+
+    // 3. Repeated image: slots are reused across images
+    {
+        const VisionStreamReport r0 = vision_stream_report(*vw_str.layer_stream);
+        size_t nd = 0;
+        bool ok = true;
+        for (int rep = 0; rep < 3; ++rep) {
+            sentinel(d_out);
+            ok = encode(vw_str, imgs[0], d_out, stream) && ok;
+            nd += diffs(fetch(d_out, n_merged(imgs[0]) * TD), ref[0]);
+        }
+        const VisionStreamReport r1 = vision_stream_report(*vw_str.layer_stream);
+        const bool counts = (r1.passes - r0.passes == 3) && (r1.layers_loaded - r0.layers_loaded == 3ULL * L) &&
+                            (r1.bytes_read - r0.bytes_read == 3ULL * resident_layer_bytes);
+        check_pass("Vision stream: repeated image x3, exact reads/passes", ok && nd == 0 && counts, static_cast<double>(nd), "bit_diffs");
+    }
+
+    // 4. Abandoned encode (layer acquired, no sync), restart with another image, stale cursor refused
+    {
+        VisionEncodeCursor old{};
+        const int stop_layer = std::min(1, L - 1);
+        while (!step_pixtral_vision_encode(lt, vw_str, imgs[2], d_out, old, stream)) {
+            if (old.layer_idx == stop_layer && old.sub_stage == 3) break;
+        }
+        const VisionStreamReport r0 = vision_stream_report(*vw_str.layer_stream);
+        const bool ok = encode(vw_str, imgs[1], d_out, stream);
+        const size_t nd = diffs(fetch(d_out, n_merged(imgs[1]) * TD), ref[1]);
+        const VisionStreamReport r1 = vision_stream_report(*vw_str.layer_stream);
+        check_pass("Vision stream: abandoned encode then new image == resident",
+                   ok && nd == 0 && r1.abandoned == r0.abandoned + 1, static_cast<double>(nd), "bit_diffs");
+        sentinel(d_aux);
+        const bool done = step_pixtral_vision_encode(lt, vw_str, imgs[2], d_aux, old, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_pass("Vision stream: stale cursor fails closed, no output",
+                   done && old.failed && untouched(d_aux, n_merged(imgs[2]) * TD), old.failed ? 1.0 : 0.0, "failed");
+    }
+
+    // 5. Read failure after setup, late in the image: the last odd layer is cut short -> the image fails with
+    //    no output; the restored file -> exact again
+    if (L >= 2) {
+        const int last_odd = ((L - 1) % 2 == 1) ? L - 1 : L - 2;
+        const uint64_t cut = meta[vstream::layer_prefix(last_odd) + ".ffn_norm.weight"].file_offset + 100;
+        std::vector<uint8_t> tail(static_cast<size_t>(file_pos[1] - cut));
+        int fd = ::open(paths[1].c_str(), O_RDWR | O_CLOEXEC);
+        bool io_ok = fd >= 0 && ::pread(fd, tail.data(), tail.size(), static_cast<off_t>(cut)) == static_cast<ssize_t>(tail.size()) &&
+                     ::ftruncate(fd, static_cast<off_t>(cut)) == 0;
+        const VisionStreamReport r0 = vision_stream_report(*vw_str.layer_stream);
+        sentinel(d_out);
+        const bool enc_ok = encode(vw_str, imgs[0], d_out, stream);
+        const bool clean = untouched(d_out, n_merged(imgs[0]) * TD);
+        const VisionStreamReport r1 = vision_stream_report(*vw_str.layer_stream);
+        check_pass("Vision stream: short file fails closed, no output",
+                   io_ok && !enc_ok && clean && r1.read_failures > r0.read_failures, enc_ok ? 1.0 : 0.0, "encode_ok");
+        io_ok = io_ok && ::pwrite(fd, tail.data(), tail.size(), static_cast<off_t>(cut)) == static_cast<ssize_t>(tail.size()) &&
+                ::fsync(fd) == 0;
+        if (fd >= 0) ::close(fd);
+        sentinel(d_out);
+        const bool ok2 = encode(vw_str, imgs[0], d_out, stream);
+        const size_t nd = diffs(fetch(d_out, n_merged(imgs[0]) * TD), ref[0]);
+        check_pass("Vision stream: next image after restore == resident", io_ok && ok2 && nd == 0, static_cast<double>(nd), "bit_diffs");
+    }
+
+    // 6. Read error (EISDIR) through a stream whose file is a directory
+    {
+        const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        const std::function<vstream::TensorMeta(const std::string&)> dir_lookup = [&](const std::string& n) {
+            vstream::TensorMeta m = lookup(n);
+            if (m.found) {
+                m.file = 0;
+                m.file_size = 1ULL << 62;
+            }
+            return m;
+        };
+        VisionWeights vw_bad = vw_str;
+        vw_bad.layer_stream = create_vision_layer_stream(L, D, F, dir_lookup, std::vector<int>{dfd}, true, why);
+        if (dfd >= 0) ::close(dfd);
+        sample_free();
+        bool enc_ok = true, clean = false;
+        if (vw_bad.layer_stream) {
+            sentinel(d_out);
+            enc_ok = encode(vw_bad, imgs[0], d_out, stream);
+            clean = untouched(d_out, n_merged(imgs[0]) * TD);
+        }
+        vw_bad.layer_stream.reset();
+        check_pass("Vision stream: read error fails closed, no output", !enc_ok && clean, enc_ok ? 1.0 : 0.0, "encode_ok");
+    }
+
+    // 7. Setup failures fall back with nothing left behind: allocation failure and a non-BF16 layout
+    {
+        // This dimension was oversized on the tested GB10. Larger devices choose
+        // from reported capacity; skip when no safe dimension can be selected.
+        size_t alloc_free_b = 0, alloc_total_b = 0;
+        const cudaError_t alloc_info_err = cudaMemGetInfo(&alloc_free_b, &alloc_total_b);
+        if (alloc_info_err != cudaSuccess) cudaGetLastError();
+        const size_t alloc_capacity_b = alloc_total_b != 0 ? alloc_total_b : alloc_free_b;
+        const uint64_t big64 = alloc_info_err == cudaSuccess && alloc_capacity_b != 0
+            ? vstream::oversized_square_dimension(alloc_capacity_b)
+            : 0;
+        const int fds0 = open_dups();
+        if (big64 == 0 || big64 > INT_MAX) {
+            ++g_skipped;
+            std::printf("  [SKIP] Vision stream: slot allocation failure -> fallback (no safe oversized dimension)\n");
+        } else {
+            const int big = static_cast<int>(big64);
+            std::map<std::string, vstream::TensorMeta> big_meta;
+            for (const auto& sp : vstream::layer_tensors(big, big)) {
+                vstream::TensorMeta m;
+                m.found = true;
+                m.dtype = "BF16";
+                m.shape = sp.cols ? std::vector<int64_t>{static_cast<int64_t>(sp.rows), static_cast<int64_t>(sp.cols)}
+                                  : std::vector<int64_t>{static_cast<int64_t>(sp.rows)};
+                m.data_size = sp.rows * (sp.cols ? sp.cols : 1) * 2;
+                m.file = 0;
+                m.file_size = std::numeric_limits<uint64_t>::max();
+                big_meta[vstream::layer_prefix(0) + sp.suffix] = m;
+            }
+            const std::function<vstream::TensorMeta(const std::string&)> big_lookup = [&](const std::string& n) {
+                auto it = big_meta.find(n);
+                return it == big_meta.end() ? vstream::TensorMeta{} : it->second;
+            };
+            const size_t free0 = vs_free_bytes();
+            std::string why_alloc;
+            auto vs_big = make_stream(big_lookup, 1, big, big, true, why_alloc);
+            const size_t free1 = vs_free_bytes();
+            const bool sticky_clear = (cudaGetLastError() == cudaSuccess);
+            const double moved_mib = (static_cast<double>(free0) - static_cast<double>(free1)) / (1024.0 * 1024.0);
+            std::printf("  allocation failure reason: %s\n", why_alloc.c_str());
+            check_pass("Vision stream: slot allocation failure -> fallback",
+                       vs_big == nullptr && why_alloc.find("exceed free device memory") != std::string::npos &&
+                           open_dups() == fds0 && sticky_clear && std::fabs(moved_mib) < 64.0,
+                       moved_mib, "MiB_moved");
+        }
+
+        const std::function<vstream::TensorMeta(const std::string&)> f16_lookup = [&](const std::string& n) {
+            vstream::TensorMeta m = lookup(n);
+            if (n == vstream::layer_prefix(L - 1) + ".attention.wo.weight") m.dtype = "F16";
+            return m;
+        };
+        std::string why_f16;
+        auto vs_f16 = make_stream(f16_lookup, L, D, F, true, why_f16);
+        std::printf("  non-BF16 layout reason: %s\n", why_f16.c_str());
+        check_pass("Vision stream: non-BF16 layout -> fallback", vs_f16 == nullptr && open_dups() == fds0, 0.0, "ok");
+    }
+
+    // 8. CUDA graph capture is refused before any work is queued
+    {
+        cudaStream_t cap = nullptr;
+        NC_CUDA_CHECK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+        NC_CUDA_CHECK(cudaStreamBeginCapture(cap, cudaStreamCaptureModeRelaxed));
+        VisionEncodeCursor cc{};
+        const bool done = step_pixtral_vision_encode(lt, vw_str, imgs[0], d_out, cc, cap);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t end_err = cudaStreamEndCapture(cap, &graph);
+        size_t nodes = 0;
+        if (graph != nullptr && cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) nodes = SIZE_MAX;
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        if (end_err != cudaSuccess) cudaGetLastError();
+        check_pass("Vision stream: graph capture refused, 0 nodes",
+                   done && cc.failed && end_err == cudaSuccess && nodes == 0, static_cast<double>(nodes), "nodes");
+        sentinel(d_out);
+        const bool ok = encode(vw_str, imgs[0], d_out, cap); // same stream, not capturing: works
+        const size_t nd = diffs(fetch(d_out, n_merged(imgs[0]) * TD), ref[0]);
+        check_pass("Vision stream: other stream after capture == resident", ok && nd == 0, static_cast<double>(nd), "bit_diffs");
+        NC_CUDA_CHECK(cudaStreamDestroy(cap));
+    }
+
+    // 9. Encoder microbenchmark (synthetic weights; not end-to-end TTFT or tok/s)
+    //    resident: layers in device memory. stream cold: files dropped from the page cache before each run and
+    //    every chunk dropped after use (the default). stream warm: page cache kept, after one warm-up run.
+    std::string why_warm;
+    VisionWeights vw_warm = vw_str;
+    vw_warm.layer_stream = make_stream(lookup, L, D, F, false, why_warm);
+    auto drop_files = [&]() {
+        for (const auto& p : paths) {
+            const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                ::close(fd);
+            }
+        }
+    };
+    size_t min_free = min_free_at_test;
+    double ms[3][3] = {};
+    bool bench_ok = (vw_warm.layer_stream != nullptr);
+    for (int i = 0; i < 3 && bench_ok; ++i) {
+        std::vector<double> t_res, t_cold, t_warm;
+        encode(vw_res, imgs[i], d_out, stream);
+        for (int r = 0; r < 3; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            encode(vw_res, imgs[i], d_out, stream);
+            t_res.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            min_free = std::min(min_free, sample_free());
+            min_free_at_test = std::min(min_free_at_test, min_free);
+        }
+        for (int r = 0; r < 3; ++r) {
+            drop_files();
+            const auto t0 = std::chrono::steady_clock::now();
+            bench_ok = encode(vw_str, imgs[i], d_out, stream) && bench_ok;
+            t_cold.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            min_free = std::min(min_free, sample_free());
+            min_free_at_test = std::min(min_free_at_test, min_free);
+        }
+        bench_ok = encode(vw_warm, imgs[i], d_out, stream) && bench_ok;
+        for (int r = 0; r < 3; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            bench_ok = encode(vw_warm, imgs[i], d_out, stream) && bench_ok;
+            t_warm.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            min_free = std::min(min_free, sample_free());
+            min_free_at_test = std::min(min_free_at_test, min_free);
+        }
+        ms[i][0] = vs_median(t_res);
+        ms[i][1] = vs_median(t_cold);
+        ms[i][2] = vs_median(t_warm);
+        const size_t nd = diffs(fetch(d_out, n_merged(imgs[i]) * TD), ref[i]);
+        bench_ok = bench_ok && nd == 0;
+        std::printf("  [BENCH encoder %d layers, %s] resident %.2f ms | stream cold page cache %.2f ms | stream warm page cache %.2f ms (median of 3)\n",
+                    L, names[i], ms[i][0], ms[i][1], ms[i][2]);
+    }
+    check_pass("Vision stream: benchmark runs exact", bench_ok, 0.0, "ok");
+
+    const VisionStreamReport rep = vision_stream_report(*vw_str.layer_stream);
+    min_free = std::min(min_free, sample_free());
+    min_free_at_test = std::min(min_free_at_test, min_free);
+    const size_t process_high_water = free_at_test_start > min_free_at_test
+        ? free_at_test_start - min_free_at_test : 0;
+    const vstream::LayerLayout lay = vstream::LayerLayout::of(D, F);
+    const uint64_t prod_res = 30ULL * resident_layer_bytes / static_cast<uint64_t>(L);
+    const uint64_t prod_dev = 2ULL * lay.slot_bytes;
+    const uint64_t prod_pin = static_cast<uint64_t>(vstream::kStages) * vstream::kStageBytes;
+    std::printf("VISION_STREAM_REPORT {\"layers\":%d,\"hidden\":%d,\"intermediate\":%d,"
+                "\"resident_layer_bytes\":%llu,\"resident_layer_bytes_cudaMemGetInfo_delta\":%lld,"
+                "\"stream_device_bytes\":%llu,\"stream_device_bytes_cudaMemGetInfo_delta\":%lld,"
+                "\"stream_pinned_host_bytes\":%llu,\"process_device_high_water_bytes_sampled_since_test_start\":%llu,"
+                "\"min_free_device_bytes_sampled_since_test_start\":%llu,"
+                "\"production_30_layer_estimate\":{\"resident_bytes\":%llu,\"stream_device_bytes\":%llu,\"pinned_host_bytes\":%llu,"
+                "\"net_device_bytes\":%lld,\"net_device_plus_pinned_bytes\":%lld,\"label\":\"derived, not measured\"},"
+                "\"encode_ms_median3\":{",
+                L, D, F,
+                static_cast<unsigned long long>(resident_layer_bytes),
+                static_cast<long long>(free_before_res) - static_cast<long long>(free_after_res),
+                static_cast<unsigned long long>(rep.device_bytes),
+                static_cast<long long>(free_before_stream) - static_cast<long long>(free_after_stream),
+                static_cast<unsigned long long>(rep.pinned_bytes), static_cast<unsigned long long>(process_high_water),
+                static_cast<unsigned long long>(min_free_at_test),
+                static_cast<unsigned long long>(prod_res), static_cast<unsigned long long>(prod_dev),
+                static_cast<unsigned long long>(prod_pin),
+                static_cast<long long>(prod_res) - static_cast<long long>(prod_dev),
+                static_cast<long long>(prod_res) - static_cast<long long>(prod_dev) - static_cast<long long>(prod_pin));
+    for (int i = 0; i < 3; ++i) {
+        std::printf("%s\"%s\":{\"resident\":%.3f,\"stream_cold_page_cache\":%.3f,\"stream_warm_page_cache\":%.3f}",
+                    i ? "," : "", names[i], ms[i][0], ms[i][1], ms[i][2]);
+    }
+    std::printf("},\"stream_stats\":{\"passes\":%llu,\"abandoned\":%llu,\"layers_loaded\":%llu,\"bytes_read\":%llu,"
+                "\"read_failures\":%llu,\"acquire_wait_us\":%llu,\"max_acquire_wait_us\":%llu},"
+                "\"note\":\"encoder-only microbenchmark on synthetic weights in %s; not end-to-end TTFT or tok/s\"}\n",
+                static_cast<unsigned long long>(rep.passes), static_cast<unsigned long long>(rep.abandoned),
+                static_cast<unsigned long long>(rep.layers_loaded), static_cast<unsigned long long>(rep.bytes_read),
+                static_cast<unsigned long long>(rep.read_failures), static_cast<unsigned long long>(rep.acquire_wait_us),
+                static_cast<unsigned long long>(rep.max_acquire_wait_us), dir.c_str());
+    std::printf("  remote VISION_ENCODE: the rank-1 status uses run_pixtral_vision_encode()'s result (checked above); "
+                "the two-rank path itself is not run here\n");
+
+    // Teardown: streams first (reader stopped, slots freed, duplicates closed), then the weights they shared
+    vw_warm.layer_stream.reset();
+    vw_str.layer_stream.reset();
+    check_pass("Vision stream: teardown closes every duplicate", open_dups() == fds_baseline,
+               static_cast<double>(open_dups() - fds_baseline), "open_dups");
+    for (void* p : dallocs) cudaFree(p);
+    for (const auto& p : paths) ::unlink(p.c_str());
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -16942,6 +17529,7 @@ int main(int argc, char** argv) {
     bool only_66 = false;
     bool only_67 = false;
     bool only_68 = false;
+    bool only_vision_stream = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -16956,6 +17544,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-66") only_66 = true;
         if (std::string(argv[i]) == "--only-67") only_67 = true;
         if (std::string(argv[i]) == "--only-68") only_68 = true;
+        if (std::string(argv[i]) == "--only-vision-stream") only_vision_stream = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -16967,6 +17556,14 @@ int main(int argc, char** argv) {
     cublasLtHandle_t lt = nullptr;
     NC_CUDA_CHECK(cudaStreamCreate(&stream));
     cublasLtCreate(&lt);
+    if (only_vision_stream) { // before any unrelated warm-up
+        test_vision_stream_gpu(lt, stream);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures, %d skipped) ===\n",
+                    g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed, g_skipped);
+        return g_failed == 0 ? 0 : 1;
+    }
     warmup_sparse_mqa_kernels();
 
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);

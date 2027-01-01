@@ -13105,8 +13105,7 @@ bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* 
     if (n_m <= 0) return true;
     if (!remote_vision_) {
         if (!weights_.vision || !weights_.vision->loaded) return false;
-        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream);
-        return true;
+        return run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_dst, stream);
     }
     const size_t rgb_bytes = img.rgb_chw.size() * sizeof(float);
     const size_t emb_bytes = static_cast<size_t>(n_m) * weights_.cfg.dim * sizeof(__nv_bfloat16);
@@ -15822,7 +15821,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool img_done = remote_vision_
                         ? encode_vision_image(img, dst, main_stream_)
                         : step_pixtral_vision_encode(lt_handle_, *weights_.vision, img, dst, vis_cursor.cur, main_stream_);
-                    if (remote_vision_ && !img_done) {
+                    // A local step reports a streamed-layer failure as done + cur.failed; never advance its embeddings
+                    const bool img_failed = remote_vision_ ? !img_done : vis_cursor.cur.failed;
+                    if (img_failed) {
                         const int failed_slot = vis_cursor.slot_id;
                         sess.stats.error = "vision encoding failed";
                         finish_session(failed_slot);
@@ -19982,11 +19983,15 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     }
                     if (alloc_err == cudaSuccess && d_emb != nullptr) {
                         h_emb.resize(emb_elems);
-                        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_emb, main_stream_);
-                        cudaError_t copy_err = cudaMemcpyAsync(h_emb.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost, main_stream_);
+                        // false only with NC_VISION_STREAM=1 when a streamed encoder layer could not be loaded
+                        const bool enc_ok = run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_emb, main_stream_);
+                        cudaError_t copy_err = enc_ok
+                            ? cudaMemcpyAsync(h_emb.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost, main_stream_)
+                            : cudaSuccess;
                         cudaError_t sync_err = (copy_err == cudaSuccess) ? cudaStreamSynchronize(main_stream_) : copy_err;
                         if (owns_tmp) cudaFree(d_emb);
-                        if (sync_err == cudaSuccess) status = 0;
+                        if (!enc_ok) status = -2; // no embeddings are sent; rank 0 fails the request
+                        else if (sync_err == cudaSuccess) status = 0;
                     }
                 }
                 if (tp_.rank() == 1) {
