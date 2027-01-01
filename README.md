@@ -495,7 +495,10 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_DROP_OLD_REASONING` | `0` | Drop `reasoning_content`/`reasoning` from assistant turns before the last user turn (`0` keeps client-supplied reasoning for exact cross-turn prefix caching; `1` drops older reasoning) |
 | `NC_IPC_TIMEOUT` | `600` | Socket read timeout (seconds) for non-keepalive IPC requests |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
-| `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe 4-query shared-prefix DSA scorer |
+| `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe shared-prefix DSA scorer |
+| `NC_DECODE_DSA_SPLIT_TP2` | `1` | Whole-lane TP=2 decode DSA ownership with Top-2048 AllGather |
+| `NC_DECODE_DSA_SPLIT_MIN_L` | `32768` | Minimum logical context length for whole-lane split admission |
+| `NC_DSA_SHARED_SPLIT` | `0` | Opt in to device-built rank-local shared8 + split-DSA composition in the fused TP=2 graph and non-fused MTP-step, MTP-chain, and trunk-verify paths |
 | `NC_DSA_DENSE_BQ4` | `1` | Dense causal `BQ=4` Flash-MQA prefill (`exp2f`, `L2::256B`) |
 | `NC_DENSE_PREFILL_MX8` | `15` via `start.sh` on DGX Spark; engine default `0` | Track B dense prefill mask (bits: `1` FFN, `2` SMQA, `4` GDP `wo`, `8` GDP `wqkv_gate`); `0` = strict Track A |
 | `NC_MOE_PREFILL_QMMA` | `1` via `start.sh` on DGX Spark; engine default `0` | Track B QMMA.SF (`E4M3 × E2M1`) MoE prefill; `0` = BF16 TC |
@@ -503,6 +506,12 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_LONG_COPY` | `7` | Copied drafts per step after a 12-token match, with one decoding session (`0` = at most 3) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
+
+### Shared8 and split-DSA composition
+
+`NC_DSA_SHARED_SPLIT=1` is a startup-only opt-in for the fused TP=2 graph and non-fused MTP-step, MTP-chain, and trunk-verify paths. Eligible waves of up to eight lanes build ownership, physical-page LCP hints, and rank-local shared spans on the device once per trunk/MTP wave. Each existing 4,112 B plan slot holds a 3,856 B shared plan, a 96 B compact owner plan, and 160 B of hints; no additional plan array is allocated. Invalid shapes, span limits above 24, or more than 16 active queries in a span fail closed to the existing wide-owner or replicated path without cancelling a required Top-2048 AllGather.
+
+The default `NC_DSA_SHARED_SPLIT=0` keeps shared8 and split-DSA mutually exclusive when split is eligible. `NC_DSA_SHARED_PREFIX=0` independently disables shared8, and `NC_DECODE_DSA_SPLIT_TP2=0` independently disables whole-lane split. Shared8 uses 25,472 B of static shared memory per CTA; occupancy, graph memory, output parity, and end-to-end throughput effects require hardware measurement. Exact checkpoint weights and the full-context configuration are unchanged.
 
 ## Query Example
 

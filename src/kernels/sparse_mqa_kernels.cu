@@ -4239,6 +4239,72 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel_cutlass(
 }
 
 
+__global__ void __launch_bounds__(32) dsa_lane_split_build_kernel(
+    const SmqaLaneBatch* __restrict__ batch,
+    DsaLaneSplitPlan* __restrict__ out,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok)
+{
+    if (out == nullptr) return;
+    __shared__ int s_ok;
+    if (threadIdx.x == 0) {
+        out->valid = 0;
+        s_ok = dsa_lane_split_validate_and_balance(batch, out, rank, topk, min_l, host_ok) ? 1 : 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_ok != 0) {
+        if (!dsa_lane_split_emit_rows(batch, out)) s_ok = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_ok != 0) out->valid = 1;
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(32) dsa_shared_split_build_kernel(
+    const SmqaLaneBatch* __restrict__ batch,
+    DsaSharedSplitSlot* __restrict__ out,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok)
+{
+    if (out == nullptr) return;
+    (void)dsa_shared_split_build(
+        batch, &out->split, &out->shared, &out->hints,
+        rank, topk, min_l, host_ok, KV_PAGE_TOKENS,
+        static_cast<int>(threadIdx.x), 32, DsaSharedPlan8::MAX_SPANS);
+}
+
+// Early scorer exits must not leave a previous valid plan authorizing owner
+// skips or RDMA.  Clear the compact split and, only for an exact composed-slot
+// match, its shared/hint bytes as well.  This is invalidation, not a rebuild.
+__global__ void __launch_bounds__(32) dsa_lane_split_invalidate_kernel(
+    DsaLaneSplitPlan* __restrict__ out,
+    DsaSharedPlan8* __restrict__ shared,
+    DsaShared8Hints* __restrict__ hints)
+{
+    if (out != nullptr) {
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(out);
+        for (size_t i = threadIdx.x; i < sizeof(*out); i += blockDim.x) bytes[i] = 0;
+    }
+    if (shared != nullptr) {
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(shared);
+        for (size_t i = threadIdx.x; i < sizeof(*shared); i += blockDim.x) bytes[i] = 0;
+    }
+    if (hints != nullptr) {
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(hints);
+        for (size_t i = threadIdx.x; i < sizeof(*hints); i += blockDim.x) bytes[i] = 0;
+    }
+}
+
+__device__ __forceinline__ bool dsa_lane_split_skip(
+    const DsaLaneSplitPlan* plan, int lane) {
+    return plan != nullptr && plan->valid != 0 &&
+           ((plan->owner_mask >> lane) & 1u) != static_cast<uint32_t>(plan->rank);
+}
+
 // Flash 8-Head Cooperative K-Reuse Native FP8 TC Decode Indexer
 // Grid: dim3(ctas_per_lane, num_lanes), Block: 128 threads (4 warps)
 // Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
@@ -4250,11 +4316,13 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx,
     float* __restrict__ scores,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     const int l = blockIdx.y;
     if (l >= batch.num_lanes) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     const int R = batch.rows[l];
     if (R <= 0 || R > 8) return;
     const int start_pos = batch.start_pos[l];
@@ -4416,6 +4484,361 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
             }
         }
         __syncthreads();
+    }
+}
+
+// 8-head shared-prefix scorer. The fallback is bit-exact to wide_h8; shared
+// spans reuse each physical K tile across up to 16 query rows.
+__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_shared8_kernel_cutlass(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ weights,
+    const SmqaLaneBatch* __restrict__ d_batch,
+    const DsaSharedPlan8* __restrict__ d_plan,
+    int cache_layer_idx,
+    float* __restrict__ scores,
+    int topk,
+    const DsaLaneSplitPlan* __restrict__ d_lane_split)
+{
+    const SmqaLaneBatch& batch = *d_batch;
+    const int score_stride = batch.score_stride;
+    const size_t layer_byte_off =
+        static_cast<size_t>(cache_layer_idx) * idx_aligned_layer_bytes(batch.kv_layer_stride_rows);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int r = lane & 3;
+
+    __align__(16) __shared__ uint8_t s_Q[8][16][128];    // 16,384 B
+    __align__(16) __shared__ uint8_t s_K[2][32][128];   //  8,192 B
+    __align__(16) __shared__ float s_ksc[2][32];        //    256 B
+    __shared__ float s_W[8][16];                        //    512 B
+    __shared__ int32_t s_qrow[DSA_SHARED8_MAX_Q];       //     64 B
+    __shared__ int32_t s_qlim[DSA_SHARED8_MAX_Q];       //     64 B
+
+    const int sw_g = g << 4;
+    const int k_warp = warp * 8;
+
+    if (d_plan == nullptr || d_plan->use_shared == 0) {
+        const int l = blockIdx.y;
+        if (l >= batch.num_lanes) return;
+        if (dsa_lane_split_skip(d_lane_split, l)) return;
+        const int R = batch.rows[l];
+        if (R <= 0 || R > 8) return;
+        const int start_pos = batch.start_pos[l];
+        const int lane_max_valid = start_pos + R;
+        if (lane_max_valid <= topk) return;
+
+        const int total_tiles = (lane_max_valid + 31) >> 5;
+        const int tile_start = blockIdx.x;
+        if (tile_start >= total_tiles) return;
+
+        const int row0 = batch.row0[l];
+        const uint8_t* idx_layer = batch.idx_cache[l] + layer_byte_off;
+        const int num_pairs = (R + 1) >> 1;
+        {
+            const int c16 = tid & 7;
+            const int qm_loc = tid >> 3;
+            for (int p = 0; p < num_pairs; ++p) {
+                const int qm = (p << 4) + qm_loc;
+                const int tq = qm >> 3;
+                const int h = qm & 7;
+                const int sw = (c16 ^ h) << 4;
+                uint8_t* dst = &s_Q[p][qm_loc][sw];
+                if (tq < R) {
+                    const int g_row = row0 + tq;
+                    *reinterpret_cast<uint4*>(dst) =
+                        *reinterpret_cast<const uint4*>(
+                            q_fp8 + (static_cast<int64_t>(g_row) * 8 + h) * 128 + (c16 << 4));
+                    if (c16 == 0) s_W[p][qm_loc] = weights[static_cast<int64_t>(g_row) * 8 + h];
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                    if (c16 == 0) s_W[p][qm_loc] = 0.0f;
+                }
+            }
+        }
+
+        const uint32_t* pt = batch.page_table[l];
+        auto issue_k32 = [&](int stage, int tile_idx) {
+            const int j_base = tile_idx << 5;
+            const uint32_t page = resolve_phys_page(pt, j_base >> 8);
+            const int off = j_base & 255;
+            const uint8_t* page_ptr = idx_layer + static_cast<size_t>(page) * INDEXER_PAGE_BYTES;
+            const uint8_t* k_tile = page_ptr + static_cast<size_t>(off) * 128;
+            const int c16 = tid & 7;
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int ki = pass * 16 + (tid >> 3);
+                const bool ok = (j_base + ki) < lane_max_valid;
+                cp_async_cg_16_mqa_l2<256>(&s_K[stage][ki][(c16 ^ (ki & 7)) << 4],
+                                           k_tile + (ki << 7) + (c16 << 4), ok);
+            }
+            if (tid < 8) {
+                const uint8_t* sc_src = page_ptr + INDEXER_PAGE_K_BYTES +
+                    static_cast<size_t>(off) * 4 + (tid << 4);
+                cp_async_cg_16_mqa(reinterpret_cast<uint8_t*>(&s_ksc[stage][0]) + (tid << 4),
+                                   sc_src, true);
+            }
+        };
+
+        issue_k32(0, tile_start);
+        cp_async_commit_mqa();
+        __syncthreads();
+
+        int step = 0;
+        for (int tile = tile_start; tile < total_tiles; tile += gridDim.x, ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            const int nxt_tile = tile + gridDim.x;
+            if (nxt_tile < total_tiles) {
+                issue_k32(nxt, nxt_tile);
+                cp_async_commit_mqa();
+                cp_async_wait_mqa<1>();
+            } else {
+                cp_async_wait_mqa<0>();
+            }
+            __syncthreads();
+
+            const uint8_t* k_ptr = &s_K[cur][k_warp + g][0];
+            uint32_t kb0[4], kb1[4];
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+                const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+                kb0[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off0);
+                kb1[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off1);
+            }
+
+            const int kc0 = k_warp + 2 * r;
+            const int kc1 = kc0 + 1;
+            const int j0 = (tile << 5) + kc0;
+            const int j1 = j0 + 1;
+            const float ks0 = (g == 0) ? s_ksc[cur][kc0] : 0.0f;
+            const float ks1 = (g == 0) ? s_ksc[cur][kc1] : 0.0f;
+
+            for (int p = 0; p < num_pairs; ++p) {
+                const int t_lo = p << 1;
+                const int t_hi = t_lo + 1;
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+                    const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[p][g][off0]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[p][g + 8][off0]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[p][g][off1]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[p][g + 8][off1]);
+                    mma_m16n8k32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, kb0[ks], kb1[ks]);
+                }
+
+                const float w_lo = s_W[p][g];
+                float v0 = w_lo * fmaxf(0.0f, d0);
+                float v1 = w_lo * fmaxf(0.0f, d1);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 16);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 16);
+
+                if (g == 0) {
+                    const int lim_lo = (t_lo < R && (start_pos + t_lo + 1 > topk))
+                        ? (start_pos + t_lo) : -1;
+                    if (j0 <= lim_lo) {
+                        scores[static_cast<int64_t>(row0 + t_lo) * score_stride + j0] = v0 * ks0;
+                    }
+                    if (j1 <= lim_lo) {
+                        scores[static_cast<int64_t>(row0 + t_lo) * score_stride + j1] = v1 * ks1;
+                    }
+                }
+
+                if (t_hi < R) {
+                    const float w_hi = s_W[p][g + 8];
+                    float v2 = w_hi * fmaxf(0.0f, d2);
+                    float v3 = w_hi * fmaxf(0.0f, d3);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 16);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 4);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 16);
+
+                    if (g == 0) {
+                        const int lim_hi = (start_pos + t_hi + 1 > topk) ? (start_pos + t_hi) : -1;
+                        if (j0 <= lim_hi) {
+                            scores[static_cast<int64_t>(row0 + t_hi) * score_stride + j0] = v2 * ks0;
+                        }
+                        if (j1 <= lim_hi) {
+                            scores[static_cast<int64_t>(row0 + t_hi) * score_stride + j1] = v3 * ks1;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const DsaSharedPlan8& plan = *d_plan;
+    if (plan.total_tiles <= 0) return;
+    const int num_workers = gridDim.x * gridDim.y;
+    const int worker = blockIdx.y * gridDim.x + blockIdx.x;
+    for (int si = 0; si < plan.num_spans; ++si) {
+        const DsaSharedSpan8& sp = plan.spans[si];
+        const int sp_len = sp.tile_end - sp.tile_begin;
+        if (sp_len <= 0) continue;
+        const int rot_worker = (worker + si * 17) % num_workers;
+        const int t_beg = sp.tile_begin +
+            static_cast<int>((static_cast<int64_t>(rot_worker) * sp_len) / num_workers);
+        const int t_end = sp.tile_begin +
+            static_cast<int>((static_cast<int64_t>(rot_worker + 1) * sp_len) / num_workers);
+        if (t_beg >= t_end) continue;
+
+        const int n_q = sp.n_q;
+        if (n_q <= 0 || n_q > DSA_SHARED8_MAX_Q) continue;
+        if (tid < n_q) {
+            s_qrow[tid] = sp.q_row[tid];
+            s_qlim[tid] = sp.q_lim[tid];
+        }
+        int span_max_valid = 0;
+        for (int q = 0; q < n_q; ++q) {
+            const int q_valid = sp.q_lim[q] + 1;
+            if (q_valid > span_max_valid) span_max_valid = q_valid;
+        }
+        if (span_max_valid <= 0) continue;
+
+        const int q_tiles = (n_q + 1) >> 1;
+        const uint8_t* idx_layer = sp.idx_cache + layer_byte_off;
+        const uint32_t* pt = sp.page_table;
+        for (int qt = 0; qt < q_tiles; ++qt) {
+            const int m = tid >> 3;
+            const int c16 = tid & 7;
+            const int rb = m >> 3;
+            const int h = m & 7;
+            const int row_idx = 2 * qt + rb;
+            const int sw = (c16 ^ (m & 7)) << 4;
+            uint8_t* dst = &s_Q[qt][m][sw];
+            if (row_idx < n_q) {
+                const int g_row = sp.q_row[row_idx];
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(
+                        q_fp8 + (static_cast<int64_t>(g_row) * 8 + h) * 128 + (c16 << 4));
+                if (c16 == 0) s_W[qt][m] = weights[static_cast<int64_t>(g_row) * 8 + h];
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                if (c16 == 0) s_W[qt][m] = 0.0f;
+            }
+        }
+
+        auto issue_k32 = [&](int stage, int tile_idx) {
+            const int j_base = tile_idx << 5;
+            const uint32_t page = resolve_phys_page(pt, j_base >> 8);
+            const int off = j_base & 255;
+            const uint8_t* page_ptr = idx_layer + static_cast<size_t>(page) * INDEXER_PAGE_BYTES;
+            const uint8_t* k_tile = page_ptr + static_cast<size_t>(off) * 128;
+            const int c16 = tid & 7;
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int ki = pass * 16 + (tid >> 3);
+                const bool ok = (j_base + ki) < span_max_valid;
+                cp_async_cg_16_mqa_l2<256>(&s_K[stage][ki][(c16 ^ (ki & 7)) << 4],
+                                           k_tile + (ki << 7) + (c16 << 4), ok);
+            }
+            if (tid < 8) {
+                const uint8_t* sc_src = page_ptr + INDEXER_PAGE_K_BYTES +
+                    static_cast<size_t>(off) * 4 + (tid << 4);
+                cp_async_cg_16_mqa(reinterpret_cast<uint8_t*>(&s_ksc[stage][0]) + (tid << 4),
+                                   sc_src, true);
+            }
+        };
+
+        issue_k32(0, t_beg);
+        cp_async_commit_mqa();
+        __syncthreads();
+
+        for (int tile = t_beg, step = 0; tile < t_end; ++tile, ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            if (tile + 1 < t_end) {
+                issue_k32(nxt, tile + 1);
+                cp_async_commit_mqa();
+                cp_async_wait_mqa<1>();
+            } else {
+                cp_async_wait_mqa<0>();
+            }
+            __syncthreads();
+
+            const int j_base = tile << 5;
+            const uint8_t* k_ptr = &s_K[cur][k_warp + g][0];
+            uint32_t kb0[4], kb1[4];
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+                const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+                kb0[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off0);
+                kb1[ks] = *reinterpret_cast<const uint32_t*>(k_ptr + off1);
+            }
+            const int kc0 = k_warp + 2 * r;
+            const int kc1 = kc0 + 1;
+            const int j0 = j_base + kc0;
+            const int j1 = j0 + 1;
+            const float ks0 = (g == 0) ? s_ksc[cur][kc0] : 0.0f;
+            const float ks1 = (g == 0) ? s_ksc[cur][kc1] : 0.0f;
+
+            for (int qt = 0; qt < q_tiles; ++qt) {
+                const int row_a = 2 * qt;
+                const int row_b = row_a + 1;
+                const int lim_a = s_qlim[row_a];
+                const int lim_b = (row_b < n_q) ? s_qlim[row_b] : -1;
+                if (lim_a < j_base && lim_b < j_base) continue;
+                const int qrow_a = s_qrow[row_a];
+                const int qrow_b = (row_b < n_q) ? s_qrow[row_b] : 0;
+
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int off0 = (ks * 32 + 4 * r) ^ sw_g;
+                    const int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[qt][g][off0]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[qt][g + 8][off0]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[qt][g][off1]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[qt][g + 8][off1]);
+                    mma_m16n8k32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, kb0[ks], kb1[ks]);
+                }
+
+                const float w_a = s_W[qt][g];
+                float v0 = w_a * fmaxf(0.0f, d0);
+                float v1 = w_a * fmaxf(0.0f, d1);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 16);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 16);
+                if (g == 0) {
+                    if (j0 <= lim_a) scores[static_cast<int64_t>(qrow_a) * score_stride + j0] = v0 * ks0;
+                    if (j1 <= lim_a) scores[static_cast<int64_t>(qrow_a) * score_stride + j1] = v1 * ks1;
+                }
+
+                if (row_b < n_q) {
+                    const float w_b = s_W[qt][g + 8];
+                    float v2 = w_b * fmaxf(0.0f, d2);
+                    float v3 = w_b * fmaxf(0.0f, d3);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, 16);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 4);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, 16);
+                    if (g == 0) {
+                        if (j0 <= lim_b) scores[static_cast<int64_t>(qrow_b) * score_stride + j0] = v2 * ks0;
+                        if (j1 <= lim_b) scores[static_cast<int64_t>(qrow_b) * score_stride + j1] = v3 * ks1;
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -4719,13 +5142,15 @@ __global__ void dsa_decode_hist11_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     uint32_t* __restrict__ stripe_hist, // [DEC_MAX_ROWS, DEC_STRIPES, DEC_HIST_BINS]
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
     int t = blockIdx.y;
     int l = blockIdx.z;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     int valid_len = batch.start_pos[l] + t + 1;
     if (valid_len <= topk) return;
@@ -4762,12 +5187,14 @@ __global__ void dsa_decode_reduce_hist_kernel_cutlass(
     uint32_t* __restrict__ out_cnt,
     uint32_t* __restrict__ cand_cnt,
     int32_t* __restrict__ topk_indices,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     int valid_len = batch.start_pos[l] + t + 1;
 
@@ -4816,13 +5243,15 @@ __global__ void dsa_decode_collect_kernel_cutlass(
     uint32_t* __restrict__ cand_cnt,
     int32_t* __restrict__ topk_indices,
     DsaCand* __restrict__ dec_cand,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
     int t = blockIdx.y;
     int l = blockIdx.z;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     uint32_t b_thresh = top11_thresh[g_row];
     if (b_thresh == 0xFFFFFFFFu) return;
@@ -4883,12 +5312,14 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
     const uint32_t* __restrict__ cand_cnt,
     const DsaCand* __restrict__ dec_cand,
     int32_t* __restrict__ topk_indices,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     uint32_t b_thresh = top11_thresh[g_row];
     if (b_thresh == 0xFFFFFFFFu) return;
@@ -6857,6 +7288,8 @@ void ensure_dsa_decode_arena() {
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<8>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    NC_CUDA_CHECK(cudaFuncSetAttribute(dsa_indexer_score_lanes_dev_shared8_kernel_cutlass,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     g_dsa_dec.ready = true;
 }
 
@@ -7599,6 +8032,123 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     }
 }
 
+void launch_dsa_lane_split_build(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok,
+    cudaStream_t stream)
+{
+    if (d_plan == nullptr) return;
+    dsa_lane_split_build_kernel<<<1, 32, 0, stream>>>(
+        d_batch, d_plan, rank, topk, min_l, host_ok);
+}
+
+static void launch_dsa_lane_split_invalidate(
+    DsaLaneSplitPlan* d_plan,
+    const DsaSharedPlan8* d_shared_plan8,
+    bool shared_split_composed,
+    cudaStream_t stream)
+{
+    if (d_plan == nullptr) return;
+    DsaSharedPlan8* shared = nullptr;
+    DsaShared8Hints* hints = nullptr;
+    if (shared_split_composed && d_shared_plan8 != nullptr) {
+        DsaSharedSplitSlot* combined = reinterpret_cast<DsaSharedSplitSlot*>(
+            const_cast<DsaSharedPlan8*>(d_shared_plan8));
+        if (d_plan == &combined->split) {
+            shared = &combined->shared;
+            hints = &combined->hints;
+        }
+    }
+    dsa_lane_split_invalidate_kernel<<<1, 32, 0, stream>>>(d_plan, shared, hints);
+}
+
+static bool dsa_lane_split_host_ok_impl(
+    bool plan_present, bool long_ctx, int dsa_n_heads,
+    int topk, int lane_split_rank, int num_lanes, int max_rows,
+    int64_t eff_rows, bool can_wide_h8)
+{
+    return plan_present && long_ctx && dsa_n_heads == 8 && topk == 2048 &&
+        (lane_split_rank == 0 || lane_split_rank == 1) &&
+        num_lanes >= 2 && num_lanes <= 8 && eff_rows >= 2 && eff_rows <= DEC_MAX_ROWS &&
+        max_rows >= 1 && max_rows <= 8 && can_wide_h8 && g_dsa_dec.ready;
+}
+
+static bool dsa_lane_split_prepare_host_ok_impl(
+    bool plan_present,
+    int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    int dsa_n_heads, int lane_split_rank, int topk,
+    cudaStream_t stream)
+{
+    static int s_decode_dsa_wide = -1;
+    if (s_decode_dsa_wide < 0) {
+        const char* e = std::getenv("NC_DECODE_DSA_WIDE");
+        s_decode_dsa_wide = (e && std::atoi(e) == 0) ? 0 : 1;
+    }
+    const int64_t eff_rows = (total_rows > 0)
+        ? static_cast<int64_t>(total_rows)
+        : static_cast<int64_t>(num_lanes) * static_cast<int64_t>(max_rows);
+    const bool can_wide_h8 = (dsa_n_heads == 8) && (s_decode_dsa_wide != 0) &&
+                             (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
+    if (plan_present && can_wide_h8 && !g_dsa_dec.ready) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+            cap_st == cudaStreamCaptureStatusNone) {
+            ensure_dsa_decode_arena();
+        }
+    }
+    return dsa_lane_split_host_ok_impl(
+        plan_present, long_ctx, dsa_n_heads, topk, lane_split_rank,
+        num_lanes, max_rows, eff_rows, can_wide_h8);
+}
+
+static int dsa_lane_split_min_l_env() {
+    static const int min_l = []() {
+        const char* e = std::getenv("NC_DECODE_DSA_SPLIT_MIN_L");
+        return e ? std::atoi(e) : 32768;
+    }();
+    return min_l;
+}
+
+bool launch_dsa_lane_split_prepare(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    int dsa_n_heads, int lane_split_rank, int topk,
+    cudaStream_t stream)
+{
+    const bool host_ok = dsa_lane_split_prepare_host_ok_impl(
+        d_plan != nullptr, num_lanes, max_rows, total_rows, long_ctx,
+        dsa_n_heads, lane_split_rank, topk, stream);
+    if (d_plan != nullptr) {
+        launch_dsa_lane_split_build(
+            d_batch, d_plan, lane_split_rank, topk,
+            dsa_lane_split_min_l_env(), host_ok ? 1 : 0, stream);
+    }
+    return host_ok;
+}
+
+bool launch_dsa_shared_split_prepare(
+    const SmqaLaneBatch* d_batch,
+    DsaSharedSplitSlot* d_plan,
+    int num_lanes, int max_rows, int total_rows, bool long_ctx,
+    int dsa_n_heads, int lane_split_rank, int topk,
+    cudaStream_t stream)
+{
+    const bool host_ok = dsa_lane_split_prepare_host_ok_impl(
+        d_plan != nullptr, num_lanes, max_rows, total_rows, long_ctx,
+        dsa_n_heads, lane_split_rank, topk, stream);
+    if (d_plan != nullptr) {
+        dsa_shared_split_build_kernel<<<1, 32, 0, stream>>>(
+            d_batch, d_plan, lane_split_rank, topk,
+            dsa_lane_split_min_l_env(), host_ok ? 1 : 0);
+    }
+    return host_ok;
+}
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -7611,12 +8161,21 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     cudaStream_t stream,
     int total_rows,
     const DsaSharedPlan* d_shared_plan,
-    int dsa_n_heads)
+    int dsa_n_heads,
+    const DsaSharedPlan8* d_shared_plan8,
+    DsaLaneSplitPlan* d_lane_split,
+    int lane_split_rank,
+    bool plans_prebuilt,
+    bool shared_split_composed)
 {
-    if (num_lanes <= 0 || max_rows <= 0) return;
-    if (!long_ctx) {
-        dim3 g(max_rows, num_lanes);
-        fill_causal_indices_lanes_dev_kernel_cutlass<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
+    if (num_lanes <= 0 || max_rows <= 0 || !long_ctx) {
+        launch_dsa_lane_split_invalidate(
+            d_lane_split, d_shared_plan8, shared_split_composed, stream);
+        if (num_lanes > 0 && max_rows > 0) {
+            dim3 g(max_rows, num_lanes);
+            fill_causal_indices_lanes_dev_kernel_cutlass<<<g, 256, 0, stream>>>(
+                topk_indices, d_batch, topk);
+        }
         return;
     }
 
@@ -7625,14 +8184,23 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         const char* e = std::getenv("NC_DECODE_DSA_WIDE");
         s_decode_dsa_wide = (e && std::atoi(e) == 0) ? 0 : 1;
     }
-    static int s_dsa_shared_prefix = -1;
-    if (s_dsa_shared_prefix < 0) {
-        const char* e = std::getenv("NC_DSA_SHARED_PREFIX");
-        s_dsa_shared_prefix = (e && std::atoi(e) == 0) ? 0 : 1;
-    }
+    static const int s_dsa_shared_prefix = dsa_shared_prefix_enabled() ? 1 : 0;
 
-    int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
-    bool can_wide = (dsa_n_heads == 4) && (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 4);
+    const int64_t eff_rows = (total_rows > 0)
+        ? static_cast<int64_t>(total_rows)
+        : static_cast<int64_t>(num_lanes) * static_cast<int64_t>(max_rows);
+    const bool can_wide_h8 = (dsa_n_heads == 8) && (s_decode_dsa_wide != 0) &&
+                             (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
+    const bool split_host_ok = plans_prebuilt
+        ? dsa_lane_split_host_ok_impl(
+              d_lane_split != nullptr, long_ctx, dsa_n_heads, topk, lane_split_rank,
+              num_lanes, max_rows, eff_rows, can_wide_h8)
+        : launch_dsa_lane_split_prepare(
+              d_batch, d_lane_split, num_lanes, max_rows, total_rows, long_ctx,
+              dsa_n_heads, lane_split_rank, topk, stream);
+
+    bool can_wide = (dsa_n_heads == 4) && (s_decode_dsa_wide != 0) &&
+                    (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 4);
     if (can_wide && !g_dsa_dec.ready) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -7648,7 +8216,8 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         if (ctas_per_lane < 16) ctas_per_lane = 16;
         if (ctas_per_lane > 48) ctas_per_lane = 48;
         dim3 score_grid(ctas_per_lane, num_lanes);
-        if (s_dsa_shared_prefix != 0 && d_shared_plan != nullptr) {
+        const bool use_shared = !split_host_ok && s_dsa_shared_prefix != 0 && d_shared_plan != nullptr;
+        if (use_shared) {
             dsa_indexer_score_lanes_dev_shared_kernel_cutlass<<<score_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, d_shared_plan, cache_layer_idx, score_scratch, topk);
         } else {
@@ -7660,23 +8229,22 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
         dim3 rgrid(max_rows, num_lanes);
         dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
+            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
         dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
+            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
         dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
+            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
         dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
         return;
     }
 
     constexpr int WARPS = 8;
     dim3 score_grid(64, max_rows, num_lanes); // Fixed grid-stride (512 keys/wave) -> 100% CUDA Graph safe!
     if (dsa_n_heads == 8) {
-        const bool can_wide_h8 = (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
         if (can_wide_h8 && !g_dsa_dec.ready) {
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -7693,8 +8261,15 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane < 16) ctas_per_lane = 16;
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
-            dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
-                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
+            if ((shared_split_composed || !split_host_ok) &&
+                s_dsa_shared_prefix != 0 && d_shared_plan8 != nullptr) {
+                dsa_indexer_score_lanes_dev_shared8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
+                    q_fp8, weights, d_batch, d_shared_plan8, cache_layer_idx,
+                    score_scratch, topk, d_lane_split);
+            } else {
+                dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
+                    q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk, d_lane_split);
+            }
         } else {
             dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
@@ -7703,16 +8278,16 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
             dim3 rgrid(max_rows, num_lanes);
             dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
+                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
             dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
+                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
             dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
+                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
             dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
             return;
         }
     } else {

@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_SH = ROOT / "scripts" / "tp4_config.sh"
+CLUSTER_SH = ROOT / "scripts" / "tp4_cluster.sh"
 LAUNCHER = ROOT / "start-flash-tp4.sh"
 
 
@@ -139,6 +140,91 @@ def launcher_prefix():
         if lines[i].rstrip("\n") == 'case "${1:-}" in':
             return "".join(lines[:i])
     raise AssertionError("could not locate launcher subcommand dispatch in start-flash-tp4.sh")
+
+
+@unittest.skipIf(BASH is None, "Bash 4+ is required for these tests")
+class Tp4RankEnvForwardingTest(unittest.TestCase):
+    def _run_rank_env(self, env):
+        proc = subprocess.run(
+            [
+                BASH,
+                "-eu",
+                "-c",
+                '''
+source "${1}"
+TP=4
+MASTER_ADDR=192.0.2.10
+MASTER_PORT=29500
+NCCL_PORT=29501
+NCCL_CHANNELS=8
+TOPO=mesh
+NODE_HCAS[1]=mlx5_1
+NODE_DEV[1]=ibp1s0
+NODE_GID[1]=1
+NODE_HCAS[2]=mlx5_2
+NODE_DEV[2]=ibp2s0
+NODE_GID[2]=3
+tp4_rank_env 2
+printf '%s\\n' "${RANK_ENV[@]}"
+''',
+                "_",
+                str(CLUSTER_SH),
+            ],
+            env=env,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines) % 2, 0, proc.stdout)
+        pairs = list(zip(lines[::2], lines[1::2]))
+        self.assertTrue(all(flag == "-e" for flag, _ in pairs), pairs)
+        return dict(value.split("=", 1) for _, value in pairs)
+
+    def test_dsa_shared_split_forwarding(self):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "NC_DSA_SHARED_SPLIT": "1",
+            "NC_DSA_SHARED_PREFIX": "0",
+            "NC_DECODE_DSA_SPLIT_TP2": "0",
+            "NC_DECODE_DSA_SPLIT_MIN_L": "32768",
+        }
+        forwarded = self._run_rank_env(env)
+        expected = {
+            "NC_TP_RANK": "2",
+            "NCCL_IB_HCA": "mlx5_2",
+            "NCCL_SOCKET_IFNAME": "ibp2s0",
+            "NCCL_IB_GID_INDEX": "3",
+            "NC_DSA_SHARED_SPLIT": "1",
+            "NC_DSA_SHARED_PREFIX": "0",
+            "NC_DECODE_DSA_SPLIT_TP2": "0",
+            "NC_DECODE_DSA_SPLIT_MIN_L": "32768",
+        }
+        for name, value in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(forwarded.get(name), value)
+        self.assertNotIn("mlx5_1", forwarded.values())
+        self.assertNotIn("ibp1s0", forwarded.values())
+
+        env["NC_DSA_SHARED_SPLIT"] = ""
+        forwarded = self._run_rank_env(env)
+        self.assertNotIn("NC_DSA_SHARED_SPLIT", forwarded)
+        env["NC_DSA_SHARED_SPLIT"] = "0"
+        forwarded = self._run_rank_env(env)
+        self.assertEqual(forwarded.get("NC_DSA_SHARED_SPLIT"), "0")
+
+    def test_start_script_env_array_includes_dsa_controls(self):
+        text = (ROOT / "scripts" / "start.sh").read_text(encoding="utf-8")
+        array = text.split("ENV_VARS=(", 1)[1].split(")", 1)[0].split()
+        for name in (
+            "NC_DSA_SHARED_SPLIT",
+            "NC_DSA_SHARED_PREFIX",
+            "NC_DECODE_DSA_SPLIT_TP2",
+            "NC_DECODE_DSA_SPLIT_MIN_L",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, array)
 
 
 @unittest.skipIf(BASH is None, "Bash 4+ is required for these tests")
