@@ -390,6 +390,7 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 | `NC_KV_POOL_PAGES` | `14080` (`3.60M` tok, `28.80 GiB`) | `23296` (`5.96M` tok, `47.66 GiB`) | `6400` (`1.64M` tok, `13.09 GiB`) | Shared paged FP8 KV+Idx pool (`256` tok/page, `2.0947 MiB`/page/rank) |
 | `NC_SPARK_MEM_RESERVE_GIB` | `7` | `7` | `5` | Headroom reserve kept free per rank during `Bet 1A` / `Bet #2` / `Bet #3` admission (reads `MemAvailable` on Spark) |
 | `NC_FITQ2_TP2_VISION_RANK1` | `1` | `1` | `1` | `1` = offload ~`3.16 GiB` Pixtral Vision encoder to rank 1 (`spark2`); `0` = keep on rank 0 |
+| `NC_VISION_STREAM` | `0` | `0` | `0` | Opt-in (`1`): on the rank that holds Vision, stream the 30 BF16 encoder layers through two device slots instead of keeping them resident (`+208 MiB` GPU, `+32 MiB` pinned host). Every completed valid image reads 3.05 GiB; abandoned or failed images can read less. On TP=2/TP=4, rank 0 already waits for the `VISION_ENCODE` reply; streaming can make that wait longer. FITQ2 Vision or an incomplete BF16 layout stays resident |
 | `HTTP_WORKERS` | `2` | `2` | `2` | Python/tokenizer frontend worker processes (`~280 MiB` each; override e.g. `HTTP_WORKERS=4`) |
 | `MAX_BATCH` | `8192` | `10240` | `16384` | Prefill chunk batch cap |
 | `K5_ADAPTER` | `0` | `0` | `0` | Opt-in (`1`) BF16 `K=5` MoE healing adapter by [Aldo Zampatti (`@azampatti`)](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) — auto-downloads & syncs `adapter.safetensors` (`0` = default exact lossless `K=10`) |

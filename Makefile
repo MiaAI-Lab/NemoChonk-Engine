@@ -58,6 +58,7 @@ KERNEL_SRCS := \
 
 KERNEL_OBJS := $(patsubst src/kernels/%.cu,$(BUILD_DIR)/k_%.o,$(KERNEL_SRCS))
 LOADER_OBJ  := $(BUILD_DIR)/weight_loader.o
+VSTREAM_OBJ := $(BUILD_DIR)/vision_stream.o
 TP_OBJ      := $(BUILD_DIR)/tp_comm.o
 RDMA_OBJ    := $(BUILD_DIR)/rdma_mesh.o
 SHM_OBJ     := $(BUILD_DIR)/shm_ring.o
@@ -66,7 +67,7 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_graph_lru $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint $(BUILD_DIR)/test_vision_stream $(BUILD_DIR)/test_vision_stream_alloc
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
@@ -80,6 +81,9 @@ $(BUILD_DIR)/k_%.o: src/kernels/%.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(LOADER_OBJ): src/weight_loader.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(VSTREAM_OBJ): src/vision_stream.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(TP_OBJ): src/tp_comm.cpp | $(BUILD_DIR)
@@ -103,13 +107,16 @@ $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(VSTREAM_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(VSTREAM_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_vision_stream_alloc: tests/test_vision_stream_alloc.cpp src/vision_stream.cpp tests/vision_stream_alloc_size.h tests/vision_stream_host_stubs/nc_vision.h | $(BUILD_DIR)
+	$(CXX) -Itests/vision_stream_host_stubs $(CXXFLAGS) -Wno-subobject-linkage -MT $@ -MF $@.d $< -o $@
+
+$(filter-out $(BUILD_DIR)/test_vision_stream_alloc,$(HOST_TESTS)): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)
