@@ -8,11 +8,6 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 export FITQ="${FITQ:-1}"
 export TP="${TP:-4}"
-export MEM_NEED_GIB="${MEM_NEED_GIB:-92}"
-export MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
-export MAX_SLOTS="${MAX_SLOTS:-16}"
-export HTTP_WORKERS="${HTTP_WORKERS:-2}"
-# MAX_BATCH and NC_KV_POOL_PAGES come from env > scripts/local.sh > scripts/tp4_config.sh defaults.
-export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-7}"
-export NC_FITQ2_TP2_VISION_RANK1="${NC_FITQ2_TP2_VISION_RANK1:-1}"
+# Do not export capacity defaults here: an exported value beats scripts/local.sh and .env.
+# The TP=4 FITQ defaults live in scripts/tp4_config.sh.
 exec "${ROOT}/start-flash-tp4.sh" "$@"

@@ -6,11 +6,8 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 export FITQ="${FITQ:-1}"
 export TP="${TP:-2}"
-export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-6400}"
-export MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
-export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-5}"
-export MAX_BATCH="${MAX_BATCH:-16384}"
-export HTTP_WORKERS="${HTTP_WORKERS:-2}"
+# Do not export capacity defaults here: an exported value beats scripts/local.sh and .env.
+# The TP=2 FITQ defaults live in scripts/tp4_config.sh.
 # PCA lookup happens in start-flash-tp4.sh after MODEL_DIR is known.
 # Do not pin PCA_SIDECAR to the Preview path here: a Derisked FITQ stand
 # bind-mounts its own model dir, so a Preview-only path is invisible in /model.
