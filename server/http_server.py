@@ -659,6 +659,27 @@ def _as_nonneg_int(val: Any) -> int:
         return 0
 
 
+def _health_response(h: dict[str, Any], model_name: str) -> dict[str, Any]:
+    """Add TensorFold's public health shape while retaining native flat fields."""
+    active = int(h.get("active_sessions", 0))
+    waiting = int(h.get("pending_requests", 0))
+    response = dict(h)
+    response.update({
+        "model": model_name,
+        "model_ids": [model_name],
+        "max_batch_size": int(h.get("max_slots", 0)),
+        "warming": False,
+        "backend": "cuda",
+        "live": {
+            "connections": active + waiting,
+            "waiting": waiting,
+            "decode_tokens_per_second": round(float(h.get("decode_tokens_per_second", 0.0)), 1),
+            "prefill_tokens_per_second": round(float(h.get("prefill_tokens_per_second", 0.0)), 1),
+        },
+    })
+    return response
+
+
 def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     max_slots = max(1, int(h.get("max_slots", 1)))
     max_seq = max(1, int(h.get("max_seq_len", 1048576)))
@@ -953,7 +974,7 @@ def make_handler(
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 try:
-                    self._send_json(200, client.health())
+                    self._send_json(200, _health_response(client.health(), model_name))
                 except Exception as exc:
                     self._send_json(503, {"status": "unavailable", "error": str(exc)})
             elif path == "/metrics":

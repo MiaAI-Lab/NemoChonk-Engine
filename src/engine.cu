@@ -14864,6 +14864,9 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.decode_rows_total       = decode_rows_total_.load(std::memory_order_relaxed);
     m.decode_gpu_us_total     = decode_gpu_us_total_.load(std::memory_order_relaxed);
     m.decode_step_us_total    = decode_step_us_total_.load(std::memory_order_relaxed);
+    const auto rates = live_rates_.snapshot(std::chrono::steady_clock::now());
+    m.decode_tokens_per_second  = rates.decode_tokens_per_second;
+    m.prefill_tokens_per_second = rates.prefill_tokens_per_second;
     return m;
 }
 
@@ -15996,11 +15999,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 auto t1 = std::chrono::steady_clock::now();
                 sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
+                live_rates_.note_prefill(sess.stats.prompt_tokens, sess.stats.cached_tokens,
+                                         sess.stats.prefill_ms, t1);
                 sess.prefill_done = true;
                 sess.t_decode_start = t1;
 
                 sess.stats.generated_tokens = 1;
                 generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+                live_rates_.note_decode(1, t1);
                 bool keep_going = sess.emit(sess.cur_tok);
                 if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
                     finish_session(pf_slot);
@@ -16323,10 +16329,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     auto& sess = *active[s];
                     sess.cur_tok = h_sampled[l];
                     sess.stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - sess.t_prefill_start).count();
+                    live_rates_.note_prefill(sess.stats.prompt_tokens, sess.stats.cached_tokens,
+                                             sess.stats.prefill_ms, t1);
                     sess.prefill_done = true;
                     sess.t_decode_start = t1;
                     sess.stats.generated_tokens = 1;
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+                    live_rates_.note_decode(1, t1);
                     bool keep_going = sess.emit(sess.cur_tok);
                     if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
                         finish_session(s);
@@ -19416,6 +19425,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
 
         generation_tokens_total_.fetch_add(static_cast<uint64_t>(total_newly_emitted), std::memory_order_relaxed);
+        live_rates_.note_decode(static_cast<uint64_t>(total_newly_emitted), std::chrono::steady_clock::now());
 
         // Send ONE batched COMMIT_GDP + worker-resident d_mtp_hidden sync TCP command for all B lanes!
         // Runs strictly BEFORE forward_mtp_cache_only_lanes (which reuses scratch_.final_hidden on workers).
