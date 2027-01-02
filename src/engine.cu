@@ -1,6 +1,7 @@
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
+#include "nc_prefill_latency.h"
 #include "nc_fitq2_knobs.h"
 #include "nc_weights.h"
 
@@ -15231,6 +15232,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
             }
 
+            static const bool env_prefill_latency = []() {
+                const char* e = std::getenv("NC_PREFILL_LATENCY");
+                return e && std::atoi(e) != 0;
+            }();
+            static nc::PrefillLatencyPolicy prefill_latency_policy;
             while (!pending_queue_.empty()) {
                 // Check if any free slot exists
                 int any_free = -1;
@@ -15238,6 +15244,41 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (!active[s]) { any_free = s; break; }
                 }
                 if (any_free < 0) break;
+
+                // Optional shortest-uncached-tokens priority admission (NC_PREFILL_LATENCY=1)
+                // with 3:1 FIFO anti-starvation.
+                size_t latency_picked_idx = 0;
+                if (env_prefill_latency && pending_queue_.size() > 1) {
+                    const size_t lim = std::min(pending_queue_.size(), prefill_latency_policy.max_scan);
+                    std::vector<nc::PendingCandidate> cands;
+                    cands.reserve(lim);
+                    for (size_t qi = 0; qi < lim; ++qi) {
+                        const auto& cand = pending_queue_[qi];
+                        const int c_plen = static_cast<int>(cand.prompt_ids.size());
+                        int c_matched = 0;
+                        if (paged_kv_enabled_ && !cand.score_sink && c_plen > 0) {
+                            std::vector<ImageSpanKey> c_spans;
+                            if (!cand.images.empty() && has_vision_) {
+                                c_spans = compute_image_spans(cand.prompt_ids, cand.images, vision_cfg_);
+                            }
+                            for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
+                                const auto& gp = global_prefixes_[static_cast<size_t>(gi)];
+                                if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
+                                if (gp.len > c_matched &&
+                                    checkpoint_matches(gp, cand.prompt_ids, c_spans, prefill_numeric_mode_tag_)) {
+                                    c_matched = gp.len;
+                                }
+                            }
+                        }
+                        cands.push_back({qi, std::max(0, c_plen - c_matched), true});
+                    }
+                    latency_picked_idx = prefill_latency_policy.select_index(cands, true);
+                    if (latency_picked_idx > 0 && latency_picked_idx < pending_queue_.size()) {
+                        std::rotate(pending_queue_.begin(),
+                                    pending_queue_.begin() + static_cast<std::ptrdiff_t>(latency_picked_idx),
+                                    pending_queue_.begin() + static_cast<std::ptrdiff_t>(latency_picked_idx + 1));
+                    }
+                }
 
                 // Handle empty prompt before paged-KV matching.
                 if (pending_queue_.front().prompt_ids.empty()) {
@@ -15311,6 +15352,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         continue;
                     }
                     if (adm == nc::PendingAdmissionDecision::kWaitForCapacity) {
+                        if (latency_picked_idx > 0 && latency_picked_idx < pending_queue_.size()) {
+                            std::rotate(pending_queue_.begin(),
+                                        pending_queue_.begin() + 1,
+                                        pending_queue_.begin() + static_cast<std::ptrdiff_t>(latency_picked_idx + 1));
+                        }
                         break;
                     }
                     if (adm == nc::PendingAdmissionDecision::kEvictThenAdmit) {
@@ -15326,6 +15372,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ConcurrentRequest req = std::move(pending_queue_.front());
                 pending_queue_.pop_front();
                 pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+                prefill_latency_policy.record_admitted(latency_picked_idx, env_prefill_latency);
 
                 if (!paged_kv_enabled_ && !req.images.empty() && has_vision_) {
                     incoming_spans = compute_image_spans(req.prompt_ids, req.images, vision_cfg_);
