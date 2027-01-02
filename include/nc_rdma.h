@@ -9,6 +9,9 @@
 
 namespace nc {
 
+struct SmqaLaneBatch;
+struct DsaLaneSplitPlan;
+
 // ============================================================================
 // Bare-Metal Direct ConnectX-7 Full-Mesh RDMA Collectives (DGX Spark GB10 TP=2/4)
 //
@@ -582,6 +585,25 @@ void launch_rdma_dsa_topk_allgather(
     const DsaSpRound* rounds,
     int n_rounds,
     bool use_u16,
+    cudaStream_t stream);
+
+void launch_rdma_dsa_lane_topk_allgather(
+    const RdmaDevChannel& ch,
+    const SmqaLaneBatch* d_batch,
+    const DsaLaneSplitPlan* d_plan,
+    int32_t* idx_topk,
+    int topk,
+    cudaStream_t stream);
+
+// Decode search cut in four (nc_dsa_cut4.h): every box sends the best topk entries of its quarter, 16 KiB per row,
+// always for total_rows rows, and picks the best topk of the four parts into topk_indices. Rows of a conversation
+// that is not cut keep their entries. The caller orders it behind any transfer that is open on another stream.
+void launch_rdma_dsa_cut4_exchange(
+    const RdmaDevChannel& ch,
+    const float* scores,        // [rows, score_stride] scores of this box's quarter
+    const SmqaLaneBatch* d_batch,
+    int32_t* topk_indices,      // [rows, topk] in: this box's part, out: the merged result
+    int total_rows, int topk, int min_l,
     cudaStream_t stream);
 
 // Single-GPU unit-test & microbenchmark entry point for P7A fused RS-Reduce + WideResidual kernel

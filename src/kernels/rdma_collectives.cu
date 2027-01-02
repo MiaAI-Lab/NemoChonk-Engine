@@ -1,6 +1,8 @@
 #include "nc_rdma.h"
 #include "nc_types.h"
+#include "nc_kernels.cuh"
 
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1408,6 +1410,265 @@ __global__ void __launch_bounds__(256) rdma_dsa_topk_ag_unpack_kernel_cutlass(
     if (finish_seq_off >= 0) {
         rdma_finish_grid(ch, s_base + static_cast<uint64_t>(finish_seq_off));
     }
+}
+
+__global__ void __launch_bounds__(256) rdma_dsa_lane_topk_pack_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    const int32_t* __restrict__ idx_topk,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const size_t row_bytes = static_cast<size_t>(topk) * sizeof(int32_t);
+    const uint32_t nbytes = static_cast<uint32_t>(
+        static_cast<size_t>(plan->xfer_rows) * row_bytes);
+    const bool use_push = rdma_can_p2p_push(ch, slot, nbytes);
+    const int r = static_cast<int>(blockIdx.x);
+    if (r < plan->xfer_rows) {
+        int4* dst_v = reinterpret_cast<int4*>(
+            ch.src[slot][ch.rank] + static_cast<size_t>(r) * row_bytes);
+        int4* push_v = use_push ? reinterpret_cast<int4*>(
+            ch.p2p_peer_rx[slot] + static_cast<size_t>(r) * row_bytes) : nullptr;
+        if (r < plan->count[ch.rank]) {
+            const int global_row = plan->rows[ch.rank][r];
+            const int4* src_v = reinterpret_cast<const int4*>(
+                idx_topk + static_cast<size_t>(global_row) * topk);
+            for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+                const int4 value = src_v[v];
+                dst_v[v] = value;
+                if (use_push) push_v[v] = value;
+            }
+        } else {
+            for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+                const int4 value = make_int4(-1, -1, -1, -1);
+                dst_v[v] = value;
+                if (use_push) push_v[v] = value;
+            }
+        }
+    }
+    rdma_post_grid(ch, s, nbytes, RDMA_OP_ALLREDUCE);
+}
+
+__global__ void __launch_bounds__(32) rdma_dsa_lane_topk_wait_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const uint32_t nbytes = static_cast<uint32_t>(
+        static_cast<size_t>(plan->xfer_rows) * static_cast<size_t>(topk) * sizeof(int32_t));
+    const bool dual = ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes;
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane < ch.world) {
+        if (lane == ch.rank) {
+            while (rdma_ld_acquire_sys(&ch.post[slot]->seq) != s) {}
+        } else {
+            const RdmaFlag* f0 = ch.wait[slot][lane][0];
+            while (rdma_ld_acquire_sys(&f0->seq) != s) {}
+            if (dual) {
+                const RdmaFlag* f1 = ch.wait[slot][lane][1];
+                while (rdma_ld_acquire_sys(&f1->seq) != s) {}
+            }
+        }
+    }
+    __syncwarp();
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+}
+
+__global__ void __launch_bounds__(256) rdma_dsa_lane_topk_unpack_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    int32_t* __restrict__ idx_topk,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const size_t row_bytes = static_cast<size_t>(topk) * sizeof(int32_t);
+    const uint32_t nbytes = static_cast<uint32_t>(
+        static_cast<size_t>(plan->xfer_rows) * row_bytes);
+    const bool use_push = rdma_can_p2p_push(ch, slot, nbytes);
+    const int peer = 1 - ch.rank;
+    const int r = static_cast<int>(blockIdx.x);
+    if (r < plan->count[peer]) {
+        const uint8_t* src_row = rdma_slot_src(ch, slot, peer, use_push) +
+            static_cast<size_t>(r) * row_bytes;
+        int4* dst_v = reinterpret_cast<int4*>(
+            idx_topk + static_cast<size_t>(plan->rows[peer][r]) * topk);
+        for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+            const uint4 u = rdma_ld_cv16(src_row + static_cast<size_t>(v) * 16);
+            dst_v[v] = make_int4(static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                                 static_cast<int32_t>(u.z), static_cast<int32_t>(u.w));
+        }
+    }
+    rdma_finish_grid(ch, s);
+}
+
+// Decode search cut in four (nc_dsa_cut4.h): grid = rows of the step, one CTA per row.
+//   Payload per row: topk int32 indices (-1 = missing), then their topk float scores.
+//   Every CTA always counts in for the post and for the finish, also when its conversation is not cut, so the size and
+//   the number of transfers never depend on a length.
+__device__ __forceinline__ bool dsa_cut4_row_cut(const SmqaLaneBatch& batch, int g_row, int topk, int min_l) {
+    const int n = batch.num_lanes;
+    for (int l = 0; l < n; ++l) {
+        const int row0 = batch.row0[l];
+        if (g_row >= row0 && g_row < row0 + batch.rows[l]) {
+            return dsa_cut4_lane_cut(batch.start_pos[l], batch.rows[l], topk, min_l);
+        }
+    }
+    return false;
+}
+
+// Same order as float_to_ord of the picking kernels. 0 (a NaN pattern) stands for a missing entry.
+__device__ __forceinline__ uint32_t dsa_cut4_ord(uint32_t bits) {
+    return bits ^ (static_cast<uint32_t>(-static_cast<int32_t>(bits >> 31)) | 0x80000000u);
+}
+
+__global__ void __launch_bounds__(256) rdma_dsa_cut4_pack_post_kernel(
+    RdmaDevChannel ch,
+    const float* __restrict__ scores,
+    const SmqaLaneBatch* __restrict__ d_batch,
+    const int32_t* __restrict__ topk_indices,
+    int topk, int min_l)
+{
+    const uint64_t s = rdma_next_seq(ch);
+    const int g_row  = static_cast<int>(blockIdx.x);
+    if (dsa_cut4_row_cut(*d_batch, g_row, topk, min_l)) {
+        const float* row  = scores + static_cast<int64_t>(g_row) * d_batch->score_stride;
+        const int4* src   = reinterpret_cast<const int4*>(topk_indices + static_cast<int64_t>(g_row) * topk);
+        uint8_t* dst      = ch.src[rdma_slot(s)][ch.rank] + static_cast<size_t>(g_row) * DSA_CUT4_ROW_BYTES;
+        int4* dst_idx     = reinterpret_cast<int4*>(dst);
+        float4* dst_score = reinterpret_cast<float4*>(dst + static_cast<size_t>(topk) * sizeof(int32_t));
+        for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+            const int4 q = src[v];
+            dst_idx[v]   = q;
+            dst_score[v] = make_float4(q.x >= 0 ? row[q.x] : -FLT_MAX, q.y >= 0 ? row[q.y] : -FLT_MAX,
+                                       q.z >= 0 ? row[q.z] : -FLT_MAX, q.w >= 0 ? row[q.w] : -FLT_MAX);
+        }
+    }
+    rdma_post_grid(ch, s, static_cast<uint32_t>(gridDim.x) * DSA_CUT4_ROW_BYTES, RDMA_OP_ALLREDUCE);
+}
+
+// Picks the best topk of the 4 x topk staged entries. Every box reads the same four parts and breaks ties by the
+// place of an entry (box, then place in its part), so all boxes get the same list in the same order.
+__global__ void __launch_bounds__(256) rdma_dsa_cut4_merge_kernel(
+    RdmaDevChannel ch,
+    const SmqaLaneBatch* __restrict__ d_batch,
+    int32_t* __restrict__ topk_indices,
+    int topk, int min_l)
+{
+    constexpr int N = DSA_CUT4_WORLD * DSA_CUT4_TOPK;
+    __align__(16) __shared__ uint32_t s_ord[N]; // 32,768 B
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_gt[256];
+    __shared__ uint32_t s_eq[256];
+    __shared__ uint32_t s_prefix, s_need, s_gt_total;
+
+    const uint64_t s = rdma_next_seq(ch);
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int g_row  = static_cast<int>(blockIdx.x);
+
+    if (dsa_cut4_row_cut(*d_batch, g_row, topk, min_l)) {
+        const size_t row_off   = static_cast<size_t>(g_row) * DSA_CUT4_ROW_BYTES;
+        const size_t score_off = row_off + static_cast<size_t>(DSA_CUT4_TOPK) * sizeof(int32_t);
+        const int slot = rdma_slot(s);
+        for (int k = 0; k < DSA_CUT4_WORLD; ++k) {
+            const uint8_t* src = ch.src[slot][k];
+            for (int v = tid; v < (DSA_CUT4_TOPK >> 2); v += 256) {
+                const uint4 q = rdma_ld_cv16(src + row_off + static_cast<size_t>(v) * 16);
+                const uint4 f = rdma_ld_cv16(src + score_off + static_cast<size_t>(v) * 16);
+                uint32_t* o = &s_ord[k * DSA_CUT4_TOPK + (v << 2)];
+                o[0] = static_cast<int32_t>(q.x) >= 0 ? dsa_cut4_ord(f.x) : 0u;
+                o[1] = static_cast<int32_t>(q.y) >= 0 ? dsa_cut4_ord(f.y) : 0u;
+                o[2] = static_cast<int32_t>(q.z) >= 0 ? dsa_cut4_ord(f.z) : 0u;
+                o[3] = static_cast<int32_t>(q.w) >= 0 ? dsa_cut4_ord(f.w) : 0u;
+            }
+        }
+        if (tid == 0) {
+            s_prefix = 0u;
+            s_need   = static_cast<uint32_t>(topk);
+        }
+        __syncthreads();
+
+        // Exact topk-th value, 8 bits per round from the top.
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t pfx  = s_prefix;
+            const uint32_t mask = (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+            for (int e = tid; e < N; e += 256) {
+                const uint32_t ord = s_ord[e];
+                const bool in      = (ord & mask) == pfx;
+                const uint32_t act = __ballot_sync(0xffffffffu, in);
+                if (in) {
+                    const uint32_t bin  = (ord >> shift) & 0xFFu;
+                    const uint32_t same = __match_any_sync(act, bin);
+                    if (__ffs(same) - 1 == (tid & 31)) atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(same)));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t need = s_need, chosen = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    const uint32_t c = s_hist[b];
+                    if (c >= need) { chosen = static_cast<uint32_t>(b); break; }
+                    need -= c;
+                }
+                s_prefix = pfx | (chosen << shift);
+                s_need   = need;
+            }
+            __syncthreads();
+        }
+
+        // All entries above the threshold, then the first s_need entries equal to it, each in the order of the parts.
+        const uint32_t thresh = s_prefix;
+        const uint32_t need   = s_need;
+        constexpr int PER_THREAD = N / 256; // 32 neighbouring entries
+        const int e0 = tid * PER_THREAD;
+        uint32_t n_gt = 0u, n_eq = 0u;
+        for (int e = e0; e < e0 + PER_THREAD; ++e) {
+            const uint32_t ord = s_ord[e];
+            n_gt += (ord > thresh) ? 1u : 0u;
+            n_eq += (ord == thresh) ? 1u : 0u;
+        }
+        s_gt[tid] = n_gt;
+        s_eq[tid] = n_eq;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t a = 0u, b = 0u;
+            for (int i = 0; i < 256; ++i) {
+                const uint32_t ga = s_gt[i], eb = s_eq[i];
+                s_gt[i] = a;
+                s_eq[i] = b;
+                a += ga;
+                b += eb;
+            }
+            s_gt_total = a;
+        }
+        __syncthreads();
+        int32_t* dst = topk_indices + static_cast<int64_t>(g_row) * topk;
+        uint32_t p_gt = s_gt[tid], p_eq = s_eq[tid];
+        const uint32_t base_eq = s_gt_total;
+        const uint8_t* idx_src = ch.src[slot][e0 / DSA_CUT4_TOPK] + row_off;
+        const int part_e0      = e0 % DSA_CUT4_TOPK;
+        for (int i = 0; i < PER_THREAD; ++i) {
+            const uint32_t ord = s_ord[e0 + i];
+            if (ord < thresh) continue;
+            uint32_t pos;
+            if (ord > thresh) {
+                pos = p_gt++;
+            } else {
+                if (p_eq >= need) continue;
+                pos = base_eq + p_eq++;
+            }
+            dst[pos] = static_cast<int32_t>(rdma_ld_cv32b(idx_src + static_cast<size_t>(part_e0 + i) * sizeof(int32_t)));
+        }
+    }
+    rdma_finish_grid(ch, s);
 }
 
 // ============================================================================
@@ -7474,6 +7735,44 @@ void launch_rdma_dsa_topk_allgather(
             launch_unpack(rounds[w0 + last], static_cast<uint32_t>(last), last);
         }
     }
+}
+
+void launch_rdma_dsa_lane_topk_allgather(
+    const RdmaDevChannel& ch,
+    const SmqaLaneBatch* d_batch,
+    const DsaLaneSplitPlan* d_plan,
+    int32_t* idx_topk,
+    int topk,
+    cudaStream_t stream)
+{
+    if (d_batch == nullptr || d_plan == nullptr || idx_topk == nullptr ||
+        topk != 2048 || ch.world != 2 || (ch.rank != 0 && ch.rank != 1)) {
+        return;
+    }
+    rdma_dsa_lane_topk_pack_kernel<<<32, 256, 0, stream>>>(ch, d_plan, idx_topk, topk);
+    rdma_dsa_lane_topk_wait_kernel<<<1, 32, 0, stream>>>(ch, d_plan, topk);
+    rdma_dsa_lane_topk_unpack_kernel<<<32, 256, 0, stream>>>(ch, d_plan, idx_topk, topk);
+}
+
+void launch_rdma_dsa_cut4_exchange(
+    const RdmaDevChannel& ch,
+    const float* scores,
+    const SmqaLaneBatch* d_batch,
+    int32_t* topk_indices,
+    int total_rows, int topk, int min_l,
+    cudaStream_t stream)
+{
+    const size_t nbytes = static_cast<size_t>(total_rows > 0 ? total_rows : 0) * DSA_CUT4_ROW_BYTES;
+    if (ch.world != DSA_CUT4_WORLD || topk != DSA_CUT4_TOPK || total_rows <= 0 || total_rows > DSA_CUT4_MAX_ROWS ||
+        nbytes > static_cast<size_t>(ch.cap)) {
+        std::fprintf(stderr, "[rdma] Fatal: dsa_cut4_exchange invalid (world=%d rows=%d topk=%d bytes=%zu cap=%u)\n",
+                     ch.world, total_rows, topk, nbytes, ch.cap);
+        std::abort();
+    }
+    const int dual_rail = (ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes) ? 1 : 0;
+    rdma_dsa_cut4_pack_post_kernel<<<total_rows, 256, 0, stream>>>(ch, scores, d_batch, topk_indices, topk, min_l);
+    rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, dual_rail);
+    rdma_dsa_cut4_merge_kernel<<<total_rows, 256, 0, stream>>>(ch, d_batch, topk_indices, topk, min_l);
 }
 
 void launch_test_rdma_pipe_reduce_wide(

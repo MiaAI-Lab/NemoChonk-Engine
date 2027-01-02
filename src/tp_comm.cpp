@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <thread>
 #include <unistd.h>
 
@@ -592,6 +593,31 @@ bool TpCommunicator::send_to_worker(int worker_rank, const void* buf, size_t nby
 bool TpCommunicator::recv_from_master(void* buf, size_t nbytes) {
     if (tp_world_ <= 1 || tp_rank_ == 0 || master_fd_ < 0 || nbytes == 0) return true;
     return read_exact(master_fd_, buf, nbytes);
+}
+
+bool TpCommunicator::allgather_at_start(const void* mine, void* all, size_t nbytes, int timeout_s) {
+    uint8_t* out = static_cast<uint8_t*>(all);
+    const size_t world = static_cast<size_t>(tp_world_);
+    std::memcpy(out + static_cast<size_t>(tp_rank_) * nbytes, mine, nbytes);
+    if (tp_world_ <= 1) return true;
+    // The limit holds for this exchange only: a command loop waits for its next command as long as it takes.
+    auto read_in_time = [&](int fd, void* buf, size_t len) {
+        timeval limit{};
+        limit.tv_sec = timeout_s;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) != 0) return false;
+        const bool ok = read_exact(fd, buf, len);
+        limit.tv_sec = 0;
+        return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0 && ok;
+    };
+    if (tp_rank_ != 0) {
+        return write_exact(master_fd_, mine, nbytes) && read_in_time(master_fd_, out, world * nbytes);
+    }
+    for (size_t w = 1; w < world; ++w) {
+        if (!read_in_time(worker_fds_[w - 1], out + w * nbytes, nbytes)) return false;
+    }
+    bool ok = true;
+    for (size_t w = 1; w < world; ++w) ok = write_exact(worker_fds_[w - 1], out, world * nbytes) && ok;
+    return ok;
 }
 
 } // namespace nc

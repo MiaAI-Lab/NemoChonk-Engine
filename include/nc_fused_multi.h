@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "nc_dsa_cut4.h"
+
 namespace nc {
 
 // Shared draft/verify layout contract.
@@ -42,6 +44,21 @@ inline int multi_r_cap(int B, int env_rcap) {
     int def = (B <= 3) ? std::min(32, 7 * B) : std::min(32, 5 * B);
     if (env_rcap > 0) return std::max(2 * B, std::min(32, env_rcap));
     return def;
+}
+
+// Planner cost (ms) of the long-context search of one step: the tokens beyond 2,048 of all B lanes. A lane whose search
+// is cut in four (nc_dsa_cut4.h) costs this box a quarter of them. With the setting off: exactly the uncut cost.
+template <typename PosOf>
+inline double dsa_ctx_cost_ms(int B, PosOf cur_pos_of, bool is_spark, const DsaCut4Cfg& cut4) {
+    double long_ctx_k = 0.0;
+    for (int b = 0; b < B; ++b) {
+        const int cur_pos = cur_pos_of(b);
+        if (cur_pos <= 2048) continue;
+        double k = static_cast<double>(cur_pos - 2048) * 1e-3;
+        if (cut4.on && dsa_cut4_lane_cut(cur_pos, 1, DSA_CUT4_TOPK, cut4.min_l)) k *= 1.0 / DSA_CUT4_WORLD;
+        long_ctx_k += k;
+    }
+    return long_ctx_k * (is_spark ? 0.008 : 0.001); // ~1584 B/tok across 12 SMQA layers / GB10 vs PRO6000 BW
 }
 
 // Deep copy promotion policy: strong >=6-gram suffix matches on B=2..6 may extend pure copy K to 4..6,

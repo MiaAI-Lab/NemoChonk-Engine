@@ -6,6 +6,8 @@
 #include <cstdint>
 
 #include "nc_types.h"
+#include "nc_dsa_split.h"
+#include "nc_dsa_cut4.h"
 
 namespace nc {
 
@@ -992,6 +994,18 @@ struct SmqaLaneBatch {
     const uint32_t* page_table[MAX_LANES]; // nullptr (flat) OR device [table_stride] table (paged)
 };
 
+struct alignas(16) DsaLaneSplitPlan {
+    uint32_t owner_mask;       // bit l: 0 -> rank 0 owns lane l, 1 -> rank 1
+    int32_t  rank;             // local rank, 0 or 1
+    int32_t  valid;            // 1 only if scoring + AG may use owner path; otherwise replicated fallback
+    int32_t  num_lanes;        // validated active lane count
+    int32_t  total_rows;       // validated sum(rows), <= 32
+    int32_t  xfer_rows;        // max(count[0], count[1]); common padded wire rows
+    int32_t  count[2];         // valid compact rows owned by each rank
+    int32_t  rows[2][SmqaLaneBatch::MAX_LANES]; // global row IDs, ascending within each rank
+};
+static_assert(sizeof(DsaLaneSplitPlan) == 288, "DsaLaneSplitPlan layout");
+
 // Round 7 Frontier 1: Single-launch multi-layer COW physical page clone (9L Nano / 13L Flash)
 void launch_kv_idx_copy_page(
     uint8_t* kv_base,
@@ -1105,6 +1119,15 @@ struct DsaSharedPlan {
     DsaSharedSpan spans[MAX_SPANS];
 };
 
+void launch_dsa_lane_split_build(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok,
+    cudaStream_t stream);
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -1117,7 +1140,40 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     cudaStream_t stream,
     int total_rows = 0,
     const DsaSharedPlan* d_shared_plan = nullptr,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4,
+    DsaLaneSplitPlan* d_lane_split = nullptr,
+    int lane_split_rank = -1,
+    int cut4_min_l = 0); // > 0, without a plan: lane_split_rank does its quarter of the search (nc_dsa_cut4.h)
+
+struct RdmaDevChannel;
+
+// NC_DECODE_DSA_WIDE of this process (default on).
+bool decode_dsa_wide_enabled();
+
+// True if the step's search is cut in four and its exchange (launch_rdma_dsa_cut4_exchange) is recorded. Settings and
+// shape of the step only, never a length, so all ranks record the same step.
+bool dsa_search_cut4_applies(
+    const DsaCut4Cfg& cfg, const RdmaDevChannel& ch,
+    bool long_ctx, int num_lanes, int max_rows, int total_rows, int dsa_n_heads, int topk);
+
+// The search of a decode step: launch_dsa_indexer_score_topk_lanes_dev, cut in four with the exchange behind it if
+// dsa_search_cut4_applies, else exactly that one call. `experts_unpacked_ev`: recorded by the unpack of the experts'
+// transfer that is still open on another stream, nullptr if there is none.
+void launch_dsa_search_cut4_lanes_dev(
+    const DsaCut4Cfg& cfg,
+    const RdmaDevChannel& ch,
+    cudaEvent_t experts_unpacked_ev,
+    const uint8_t* q_fp8,
+    const float* weights,
+    const SmqaLaneBatch* d_batch,
+    int num_lanes, int max_rows, int cache_layer_idx,
+    bool long_ctx,
+    float* score_scratch,
+    int32_t* topk_indices,
+    int topk,
+    cudaStream_t stream,
+    int total_rows,
+    int dsa_n_heads);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,
